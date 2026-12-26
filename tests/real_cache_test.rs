@@ -119,9 +119,9 @@ fn verify_real_samp_cache_sample() {
     let mut index = CacheIndex::default();
     let mut entries_copy = entries.clone();
     for i in 0..entries_copy.len().min(50) {
-        let res = samp_cache_viewer::cache::index_single_file(
+        let res = samp_cache_viewer::cache::index_entry(
             entries_copy[i].id,
-            &entries_copy[i].path,
+            &entries_copy[i].source,
             entries_copy[i].kind,
         );
         entries_copy[i].texture_names = res.texture_names;

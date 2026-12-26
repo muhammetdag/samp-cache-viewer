@@ -20,6 +20,11 @@ pub struct AppConfig {
     pub backface_culling: bool,
     pub bg_preset: usize,
     pub fov_degrees: f32,
+    /// Picked by hand; normally the game is found on its own
+    pub game_dir: Option<String>,
+    /// Primary and secondary vehicle colour
+    pub paint: [[u8; 3]; 2],
+    pub show_damaged: bool,
 }
 
 impl Default for AppConfig {
@@ -40,13 +45,24 @@ impl Default for AppConfig {
             backface_culling: false,
             bg_preset: 0,
             fov_degrees: 45.0,
+            game_dir: None,
+            paint: [[214, 218, 224], [52, 58, 68]],
+            show_damaged: false,
         }
+    }
+}
+
+/// Folder for settings and AI tags. `SAMP_CACHE_VIEWER_CONFIG_DIR` overrides it (used by tests).
+pub fn config_dir() -> Option<PathBuf> {
+    match std::env::var_os("SAMP_CACHE_VIEWER_CONFIG_DIR") {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => dirs::config_dir().map(|d| d.join("samp-cache-viewer")),
     }
 }
 
 impl AppConfig {
     pub fn config_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("samp-cache-viewer").join("config.json"))
+        config_dir().map(|d| d.join("config.json"))
     }
 
     pub fn load() -> Self {

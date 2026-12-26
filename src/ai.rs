@@ -1,4 +1,6 @@
+use crate::archive::{is_archive_path, Source};
 use crate::cache::{expand_search_terms, CacheEntry, FileKind, ModelCategory};
+use crate::config::config_dir;
 use crate::raster::render_dff_thumbnail;
 use crate::rw::dff::parse_dff;
 use crate::rw::txd::parse_txd;
@@ -29,13 +31,18 @@ pub struct AiCacheStore {
 
 impl AiCacheStore {
     pub fn cache_path(folder: &Path) -> PathBuf {
-        let hash_name = folder
+        let mut hash_name = folder
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "default".to_string());
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("samp-cache-viewer")
+        // Archives in different folders often share a name (custom.img, gta3.img).
+        if is_archive_path(folder) {
+            if let Some(parent) = folder.parent().and_then(|p| p.file_name()) {
+                hash_name = format!("{}_{}", parent.to_string_lossy(), hash_name);
+            }
+        }
+        config_dir()
+            .unwrap_or_else(|| PathBuf::from(".").join("samp-cache-viewer"))
             .join("ai_cache")
             .join(format!("{}.json", hash_name))
     }
@@ -171,13 +178,13 @@ pub fn analyze_model_colors(rgb: &[u8]) -> Vec<String> {
     out
 }
 
-/// Generates a PNG thumbnail for a DFF model using matched TXD paths (if available).
+/// Generates a PNG thumbnail for a DFF model using matched TXD files (if available).
 pub fn render_entry_thumbnail_rgb(
-    entry_path: &Path,
-    txd_paths: &[PathBuf],
+    entry: &Source,
+    txds: &[Source],
     size: usize,
 ) -> Result<Vec<u8>, String> {
-    let bytes = std::fs::read(entry_path).map_err(|e| e.to_string())?;
+    let bytes = entry.read()?;
     let model = parse_dff(&bytes).map_err(|e| e.message)?;
     let required: HashSet<String> = model
         .texture_names
@@ -185,11 +192,11 @@ pub fn render_entry_thumbnail_rgb(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     let mut textures = HashMap::new();
-    for tpath in txd_paths {
+    for txd in txds {
         if required.iter().all(|k| textures.contains_key(k)) {
             break;
         }
-        if let Ok(tbytes) = std::fs::read(tpath) {
+        if let Ok(tbytes) = txd.read() {
             if let Ok(arch) = parse_txd(&tbytes) {
                 for tex in arch.textures {
                     let k = tex.name.to_ascii_lowercase();

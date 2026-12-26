@@ -5,10 +5,11 @@ use samp_cache_viewer::app::SampCacheApp;
 const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 fn main() -> eframe::Result<()> {
-    let initial_folder = std::env::args().nth(1).map(std::path::PathBuf::from);
+    // A cache folder or an .img archive
+    let initial_path = std::env::args_os().nth(1).map(std::path::PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("SA-MP Cache Viewer — DFF / TXD Studio")
+        .with_title("SA-MP Cache Viewer — DFF / TXD / IMG Studio")
         .with_inner_size([1480.0, 900.0])
         .with_min_inner_size([960.0, 600.0]);
 
@@ -25,6 +26,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "SA-MP Cache Viewer",
         native_options,
-        Box::new(move |cc| Ok(Box::new(SampCacheApp::new(cc, initial_folder)))),
+        Box::new(move |cc| Ok(Box::new(SampCacheApp::new(cc, initial_path)))),
     )
 }

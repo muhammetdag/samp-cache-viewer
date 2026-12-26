@@ -1,5 +1,5 @@
 use crate::rw::{
-    format_rw_version, Reader, RwError, RwResult, CHUNK_ATOMIC, CHUNK_BIN_MESH_PLG, CHUNK_CLUMP,
+    format_rw_version, ChunkHeader, Reader, RwError, RwResult, CHUNK_ATOMIC, CHUNK_BIN_MESH_PLG, CHUNK_CLUMP,
     CHUNK_EXTENSION, CHUNK_FRAME_LIST, CHUNK_FRAME_NAME, CHUNK_GEOMETRY, CHUNK_GEOMETRY_LIST,
     CHUNK_MATERIAL, CHUNK_MATERIAL_LIST, CHUNK_STRING, CHUNK_STRUCT, CHUNK_TEXTURE,
 };
@@ -105,6 +105,19 @@ fn z_up_to_y_up_vec(v: Vec3) -> Vec3 {
     Vec3::new(v.x, v.z, -v.y)
 }
 
+/// "Locked" models claim an oversized clump struct (normally 4 or 12 bytes) that hides
+/// everything after it. Without this they would show up as an empty model.
+fn check_not_locked(data: &[u8], clump: &ChunkHeader, geometry_count: usize) -> RwResult<()> {
+    let mut r = Reader::new(data);
+    r.seek(clump.data_offset);
+    match r.read_chunk_header() {
+        Ok(h) if geometry_count == 0 && h.chunk_type == CHUNK_STRUCT && h.size > 12 => Err(
+            RwError::new("Model kilitlenmiş ya da bozuk: içindeki geometri okunamıyor."),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Fast metadata-only scan: extracts RW version, texture names, and rough counts without building render meshes.
 pub fn read_dff_index_info(data: &[u8]) -> RwResult<DffIndexInfo> {
     let mut r = Reader::new(data);
@@ -167,6 +180,8 @@ pub fn read_dff_index_info(data: &[u8]) -> RwResult<DffIndexInfo> {
         }
         r.seek(end);
     }
+
+    check_not_locked(data, &clump_hdr, geometry_count)?;
 
     texture_names.sort_by_key(|a| a.to_ascii_lowercase());
     texture_names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -257,6 +272,8 @@ pub fn parse_dff(data: &[u8]) -> RwResult<DffModel> {
         r.seek(end);
     }
 
+    check_not_locked(data, &clump_hdr, geometries.len())?;
+
     // Compute world matrices for frames
     compute_world_matrices(&mut frames);
 
@@ -300,10 +317,6 @@ pub fn parse_dff(data: &[u8]) -> RwResult<DffModel> {
                 let p_local = Vec3::from_array(v.pos);
                 let p_world = world_mat.transform_point3(p_local);
                 let p_yup = z_up_to_y_up_vec(p_world);
-                if p_yup.is_finite() {
-                    bbox_min = bbox_min.min(p_yup);
-                    bbox_max = bbox_max.max(p_yup);
-                }
 
                 let n_local = Vec3::from_array(v.normal);
                 let n_world = normal_mat.transform_vector3(n_local).normalize_or_zero();
@@ -359,7 +372,14 @@ pub fn parse_dff(data: &[u8]) -> RwResult<DffModel> {
                 }
                 let new_idx = *remap.entry(orig_idx).or_insert_with(|| {
                     let idx = sm_verts.len() as u32;
-                    sm_verts.push(transformed_verts[orig_idx as usize].clone());
+                    let vert = transformed_verts[orig_idx as usize].clone();
+                    // Only drawn vertices count: some models carry garbage in unused ones.
+                    let pos = Vec3::from_array(vert.pos);
+                    if pos.is_finite() {
+                        bbox_min = bbox_min.min(pos);
+                        bbox_max = bbox_max.max(pos);
+                    }
+                    sm_verts.push(vert);
                     idx
                 });
                 sm_indices.push(new_idx);

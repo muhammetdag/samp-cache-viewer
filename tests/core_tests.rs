@@ -1,4 +1,5 @@
 use samp_cache_viewer::ai::{analyze_model_colors, score_entry_search, AiRecord};
+use samp_cache_viewer::archive::Source;
 use samp_cache_viewer::cache::{classify_model, CacheEntry, FileKind, ModelCategory};
 use samp_cache_viewer::export::export_dff_obj;
 use samp_cache_viewer::raster::render_dff_thumbnail;
@@ -16,6 +17,8 @@ fn sample_entry(name: &str, kind: FileKind, frames: &[&str], textures: &[&str]) 
         name: name.to_string(),
         stem: name.to_string(),
         path: PathBuf::from(name),
+        source: Source::Disk(PathBuf::from(name)),
+        archive_id: None,
         kind,
         category,
         size_bytes: 1024,

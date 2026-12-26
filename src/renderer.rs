@@ -1,9 +1,11 @@
 use crate::rw::dff::DffModel;
 use crate::rw::txd::TxdTexture;
+use crate::vehicle::{self, Paint, Visibility};
 use glam::{Mat4, Vec3};
 use glow::HasContext;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderMode {
@@ -140,6 +142,16 @@ impl OrbitCamera {
     }
 }
 
+/// Rotation chosen in the viewport, around the centre of the model.
+pub fn model_matrix(center: Vec3, rot_deg: [f32; 3]) -> Mat4 {
+    let [x, y, z] = rot_deg.map(f32::to_radians);
+    Mat4::from_translation(center)
+        * Mat4::from_rotation_z(z)
+        * Mat4::from_rotation_y(y)
+        * Mat4::from_rotation_x(x)
+        * Mat4::from_translation(-center)
+}
+
 struct GpuSubmesh {
     vao: glow::NativeVertexArray,
     vbo: glow::NativeBuffer,
@@ -149,6 +161,18 @@ struct GpuSubmesh {
     base_color: [f32; 4],
     has_alpha: bool,
     specular: f32,
+    paint: Paint,
+    visibility: Visibility,
+    geometry: usize,
+}
+
+/// Drawn over the model: position and RGBA for every corner.
+#[derive(Debug, Default)]
+pub struct Overlay {
+    pub triangles: Vec<f32>,
+    pub lines: Vec<f32>,
+    /// Shown through the model instead of being hidden by it
+    pub on_top: bool,
 }
 
 pub struct RenderSettings {
@@ -160,6 +184,14 @@ pub struct RenderSettings {
     pub backface_culling: bool,
     pub bg_preset: usize,
     pub model_rot_deg: [f32; 3],
+    /// Primary and secondary vehicle colour
+    pub paint: [[u8; 3]; 2],
+    pub show_damaged: bool,
+    /// Geometry index of the part selected for editing
+    pub highlight: Option<usize>,
+    /// How strongly that part is marked, 0..1
+    pub highlight_strength: f32,
+    pub overlay: Option<Arc<Overlay>>,
     pub pending_screenshot: Option<PathBuf>,
 }
 
@@ -167,6 +199,11 @@ pub struct GlScene {
     mesh_program: Option<glow::NativeProgram>,
     line_program: Option<glow::NativeProgram>,
     bg_program: Option<glow::NativeProgram>,
+    overlay_program: Option<glow::NativeProgram>,
+    overlay_vao: Option<glow::NativeVertexArray>,
+    overlay_vbo: Option<glow::NativeBuffer>,
+    /// What the overlay buffer holds now
+    overlay: Option<Arc<Overlay>>,
     bg_vao: Option<glow::NativeVertexArray>,
     bg_vbo: Option<glow::NativeBuffer>,
     white_tex: Option<glow::NativeTexture>,
@@ -178,13 +215,17 @@ pub struct GlScene {
     bbox_vao: Option<glow::NativeVertexArray>,
     bbox_vbo: Option<glow::NativeBuffer>,
     submeshes: Vec<GpuSubmesh>,
-    textures: Vec<glow::NativeTexture>,
+    /// By lowercase name, with whether it has transparency
+    textures: HashMap<String, (glow::NativeTexture, bool)>,
+    /// Pivot of the model rotation. Stays put while a model is edited, so the view does not jump.
+    pub center: Vec3,
     pub model_min: Vec3,
     pub model_max: Vec3,
     pub last_screenshot_status: Option<Result<String, String>>,
     pub gl_error: Option<String>,
     initialized: bool,
-    pending_upload: Option<(DffModel, HashMap<String, TxdTexture>)>,
+    pending_model: Option<DffModel>,
+    pending_textures: Option<HashMap<String, TxdTexture>>,
     pending_clear: bool,
     grid_scale: f32,
     grid_y: f32,
@@ -197,6 +238,10 @@ impl Default for GlScene {
             mesh_program: None,
             line_program: None,
             bg_program: None,
+            overlay_program: None,
+            overlay_vao: None,
+            overlay_vbo: None,
+            overlay: None,
             bg_vao: None,
             bg_vbo: None,
             white_tex: None,
@@ -208,13 +253,15 @@ impl Default for GlScene {
             bbox_vao: None,
             bbox_vbo: None,
             submeshes: Vec::new(),
-            textures: Vec::new(),
+            textures: HashMap::new(),
+            center: Vec3::new(0.0, 1.0, 0.0),
             model_min: Vec3::new(-1.0, 0.0, -1.0),
             model_max: Vec3::new(1.0, 2.0, 1.0),
             last_screenshot_status: None,
             gl_error: None,
             initialized: false,
-            pending_upload: None,
+            pending_model: None,
+            pending_textures: None,
             pending_clear: false,
             grid_scale: 1.0,
             grid_y: 0.0,
@@ -276,6 +323,14 @@ uniform vec3 u_cam_pos;
 uniform int u_use_tex;
 uniform int u_mode; // 0=lit, 1=wire, 2=normals
 uniform float u_specular;
+uniform float u_highlight;
+
+// Marks the part selected for editing by its edges, so its colours stay recognisable
+vec3 mark(vec3 color, vec3 n) {
+    vec3 view = normalize(u_cam_pos - v_world_pos);
+    float edge = pow(1.0 - abs(dot(n, view)), 1.5);
+    return mix(color, vec3(0.26, 0.62, 1.0), u_highlight * clamp(0.18 + 0.7 * edge, 0.0, 1.0));
+}
 
 void main() {
     if (u_mode == 1) {
@@ -289,7 +344,7 @@ void main() {
     }
 
     if (u_mode == 2) {
-        frag_color = vec4(n * 0.5 + 0.5, 1.0);
+        frag_color = vec4(mark(n * 0.5 + 0.5, n), 1.0);
         return;
     }
 
@@ -320,7 +375,7 @@ void main() {
         + fill_diff * vec3(0.45, 0.56, 0.74) * 0.42;
     vec3 color = albedo.rgb * light + vec3(spec) + vec3(0.55, 0.74, 0.98) * rim * 0.20;
 
-    frag_color = vec4(color, albedo.a);
+    frag_color = vec4(mark(color, n), max(albedo.a, 0.5 * u_highlight));
 }
 "#;
 
@@ -345,6 +400,29 @@ void main() {
 }
 "#;
 
+const OVERLAY_VERT: &str = r#"#version 150
+in vec3 a_pos;
+in vec4 a_color;
+
+uniform mat4 u_mvp;
+uniform vec3 u_cam_pos;
+out vec4 v_color;
+
+void main() {
+    v_color = a_color;
+    // A little nearer to the camera: the same place on screen, but in front of the surface
+    gl_Position = u_mvp * vec4(mix(a_pos, u_cam_pos, 0.002), 1.0);
+}
+"#;
+
+const OVERLAY_FRAG: &str = r#"#version 150
+in vec4 v_color;
+out vec4 frag_color;
+void main() {
+    frag_color = v_color;
+}
+"#;
+
 impl GlScene {
     pub fn queue_model(&mut self, model: DffModel, textures: HashMap<String, TxdTexture>) {
         self.model_min = Vec3::from_array(model.bbox_min);
@@ -352,12 +430,28 @@ impl GlScene {
         let size = (self.model_max - self.model_min).max_element().max(0.1);
         self.grid_scale = (size * 0.18).max(0.05);
         self.grid_y = self.model_min.y;
-        self.pending_upload = Some((model, textures));
+        self.center = (self.model_min + self.model_max) * 0.5;
+        self.pending_model = Some(model);
+        self.pending_textures = Some(textures);
         self.pending_clear = false;
     }
 
+    /// Shows an edited version of the current model with the textures it already has.
+    pub fn queue_meshes(&mut self, model: DffModel) {
+        self.model_min = Vec3::from_array(model.bbox_min);
+        self.model_max = Vec3::from_array(model.bbox_max);
+        self.pending_model = Some(model);
+    }
+
+    /// Like `queue_meshes`, when the edit brought in a new texture.
+    pub fn queue_edited(&mut self, model: DffModel, textures: HashMap<String, TxdTexture>) {
+        self.queue_meshes(model);
+        self.pending_textures = Some(textures);
+    }
+
     pub fn queue_clear(&mut self) {
-        self.pending_upload = None;
+        self.pending_model = None;
+        self.pending_textures = None;
         self.pending_clear = true;
     }
 
@@ -435,6 +529,11 @@ impl GlScene {
             Ok(p) => self.bg_program = Some(p),
             Err(e) => errs.push(format!("BG: {}", e)),
         }
+        let attribs = [(0, "a_pos"), (1, "a_color")];
+        match Self::compile_program(gl, OVERLAY_VERT, OVERLAY_FRAG, &attribs) {
+            Ok(p) => self.overlay_program = Some(p),
+            Err(e) => errs.push(format!("Overlay: {}", e)),
+        }
         if !errs.is_empty() {
             let msg = errs.join(" | ");
             eprintln!("[GlScene] {}", msg);
@@ -482,6 +581,8 @@ impl GlScene {
             self.white_tex = Some(tex);
         }
 
+        self.overlay_vao = gl.create_vertex_array().ok();
+        self.overlay_vbo = gl.create_buffer().ok();
         self.grid_vao = gl.create_vertex_array().ok();
         self.grid_vbo = gl.create_buffer().ok();
         self.axes_vao = gl.create_vertex_array().ok();
@@ -521,6 +622,50 @@ impl GlScene {
         gl.bind_vertex_array(None);
     }
 
+    unsafe fn draw_overlay(&mut self, gl: &glow::Context, overlay: &Arc<Overlay>, mvp: &Mat4, cam_pos: Vec3) {
+        let (Some(prog), Some(vao), Some(vbo)) = (self.overlay_program, self.overlay_vao, self.overlay_vbo) else {
+            return;
+        };
+        gl.bind_vertex_array(Some(vao));
+        if !self.overlay.as_ref().is_some_and(|o| Arc::ptr_eq(o, overlay)) {
+            let bytes = |v: &[f32]| std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v));
+            let (triangles, lines) = (bytes(&overlay.triangles), bytes(&overlay.lines));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, (triangles.len() + lines.len()) as i32, glow::DYNAMIC_DRAW);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, triangles);
+            gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, triangles.len() as i32, lines);
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 28, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 4, glow::FLOAT, false, 28, 12);
+            self.overlay = Some(Arc::clone(overlay));
+        }
+        gl.use_program(Some(prog));
+        gl.uniform_matrix_4_f32_slice(
+            gl.get_uniform_location(prog, "u_mvp").as_ref(),
+            false,
+            &mvp.to_cols_array(),
+        );
+        gl.uniform_3_f32_slice(
+            gl.get_uniform_location(prog, "u_cam_pos").as_ref(),
+            &cam_pos.to_array(),
+        );
+        gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+        gl.disable(glow::CULL_FACE);
+        gl.enable(glow::BLEND);
+        gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+        gl.depth_mask(false);
+        if overlay.on_top {
+            gl.disable(glow::DEPTH_TEST);
+        }
+        let triangles = (overlay.triangles.len() / 7) as i32;
+        gl.draw_arrays(glow::TRIANGLES, 0, triangles);
+        gl.draw_arrays(glow::LINES, triangles, (overlay.lines.len() / 7) as i32);
+        gl.enable(glow::DEPTH_TEST);
+        gl.depth_mask(true);
+        gl.disable(glow::BLEND);
+    }
+
     unsafe fn rebuild_helpers(&mut self, gl: &glow::Context, grid_col: [f32; 3]) {
         let half = 10i32;
         let step = self.grid_scale;
@@ -533,8 +678,7 @@ impl GlScene {
 
         let mut grid = Vec::new();
         let extent = half as f32 * step;
-        let center_x = (self.model_min.x + self.model_max.x) * 0.5;
-        let center_z = (self.model_min.z + self.model_max.z) * 0.5;
+        let (center_x, center_z) = (self.center.x, self.center.z);
         for i in -half..=half {
             let p = i as f32 * step;
             let c = if i == 0 { major } else { grid_col };
@@ -583,26 +727,22 @@ impl GlScene {
         Self::upload_lines(gl, self.bbox_vao, self.bbox_vbo, &bbox);
     }
 
-    unsafe fn clear_model(&mut self, gl: &glow::Context) {
+    unsafe fn clear_meshes(&mut self, gl: &glow::Context) {
         for sm in self.submeshes.drain(..) {
             gl.delete_buffer(sm.vbo);
             gl.delete_buffer(sm.ebo);
             gl.delete_vertex_array(sm.vao);
         }
-        for tex in self.textures.drain(..) {
+    }
+
+    unsafe fn clear_textures(&mut self, gl: &glow::Context) {
+        for (_, (tex, _)) in self.textures.drain() {
             gl.delete_texture(tex);
         }
     }
 
-    unsafe fn upload_model(
-        &mut self,
-        gl: &glow::Context,
-        model: DffModel,
-        tex_map: HashMap<String, TxdTexture>,
-        grid_col: [f32; 3],
-    ) {
-        self.clear_model(gl);
-        let mut gpu_tex_map = HashMap::<String, (glow::NativeTexture, bool)>::new();
+    unsafe fn upload_textures(&mut self, gl: &glow::Context, tex_map: HashMap<String, TxdTexture>) {
+        self.clear_textures(gl);
 
         for (key, t) in tex_map {
             let expected = (t.width as usize) * (t.height as usize) * 4;
@@ -637,12 +777,25 @@ impl GlScene {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
                 gl.bind_texture(glow::TEXTURE_2D, None);
-                self.textures.push(tex);
-                gpu_tex_map.insert(key.to_ascii_lowercase(), (tex, t.has_alpha));
+                let old = self.textures.insert(key.to_ascii_lowercase(), (tex, t.has_alpha));
+                if let Some((old, _)) = old {
+                    gl.delete_texture(old);
+                }
             }
         }
+    }
 
-        for rm in &model.render_meshes {
+    unsafe fn upload_meshes(&mut self, gl: &glow::Context, model: DffModel, grid_col: [f32; 3]) {
+        self.clear_meshes(gl);
+
+        let is_vehicle = vehicle::is_vehicle(&model);
+        let wheels = if is_vehicle {
+            vehicle::wheel_copies(&model)
+        } else {
+            Vec::new()
+        };
+
+        for rm in model.render_meshes.iter().chain(&wheels) {
             if rm.indices.is_empty() || rm.vertices.is_empty() {
                 continue;
             }
@@ -702,17 +855,25 @@ impl GlScene {
             gl.bind_vertex_array(None);
 
             let tex_key = rm.material.texture_name.to_ascii_lowercase();
-            let (tex_handle, tex_alpha) = gpu_tex_map
+            let (tex_handle, tex_alpha) = self
+                .textures
                 .get(&tex_key)
                 .map(|&(t, a)| (Some(t), a))
                 .unwrap_or((None, false));
 
-            let base_color = [
-                rm.material.color[0] as f32 / 255.0,
-                rm.material.color[1] as f32 / 255.0,
-                rm.material.color[2] as f32 / 255.0,
-                rm.material.color[3] as f32 / 255.0,
-            ];
+            let (paint, visibility) = if is_vehicle {
+                (
+                    vehicle::paint_of(rm.material.color),
+                    vehicle::visibility(&model, &rm.frame_name),
+                )
+            } else {
+                (Paint::Fixed(rm.material.color), Visibility::Always)
+            };
+            let color = match paint {
+                Paint::Fixed(c) => c,
+                _ => rm.material.color,
+            };
+            let base_color = color.map(|c| c as f32 / 255.0);
 
             self.submeshes.push(GpuSubmesh {
                 vao,
@@ -723,6 +884,9 @@ impl GlScene {
                 base_color,
                 has_alpha: tex_alpha || base_color[3] < 0.98,
                 specular: rm.material.specular,
+                paint,
+                visibility,
+                geometry: rm.geometry_index,
             });
         }
 
@@ -747,10 +911,14 @@ impl GlScene {
 
             if self.pending_clear {
                 self.pending_clear = false;
-                self.clear_model(gl);
+                self.clear_meshes(gl);
+                self.clear_textures(gl);
             }
-            if let Some((model, tex_map)) = self.pending_upload.take() {
-                self.upload_model(gl, model, tex_map, bg.grid);
+            if let Some(tex_map) = self.pending_textures.take() {
+                self.upload_textures(gl, tex_map);
+            }
+            if let Some(model) = self.pending_model.take() {
+                self.upload_meshes(gl, model, bg.grid);
                 self.last_bg_preset = preset_idx;
             } else if self.last_bg_preset != preset_idx {
                 self.rebuild_helpers(gl, bg.grid);
@@ -790,13 +958,7 @@ impl GlScene {
             let proj = camera.proj_matrix(aspect);
             let vp_mat = proj * view;
 
-            let center = (self.model_min + self.model_max) * 0.5;
-            let rot_mat = Mat4::from_rotation_z(settings.model_rot_deg[2].to_radians())
-                * Mat4::from_rotation_y(settings.model_rot_deg[1].to_radians())
-                * Mat4::from_rotation_x(settings.model_rot_deg[0].to_radians());
-            let model_mat = Mat4::from_translation(center)
-                * rot_mat
-                * Mat4::from_translation(-center);
+            let model_mat = model_matrix(self.center, settings.model_rot_deg);
             let mvp_model = vp_mat * model_mat;
             let cam_pos = camera.position();
 
@@ -853,6 +1015,7 @@ impl GlScene {
                 let loc_use_tex = gl.get_uniform_location(prog, "u_use_tex");
                 let loc_mode = gl.get_uniform_location(prog, "u_mode");
                 let loc_spec = gl.get_uniform_location(prog, "u_specular");
+                let loc_highlight = gl.get_uniform_location(prog, "u_highlight");
                 let loc_tex = gl.get_uniform_location(prog, "u_tex");
                 gl.uniform_1_i32(loc_tex.as_ref(), 0);
 
@@ -890,6 +1053,27 @@ impl GlScene {
                         if !wire_override && sm.has_alpha != alpha_pass {
                             continue;
                         }
+                        let visible = match sm.visibility {
+                            Visibility::Always => true,
+                            Visibility::WhenIntact => !settings.show_damaged,
+                            Visibility::WhenDamaged => settings.show_damaged,
+                            Visibility::Never => false,
+                        };
+                        let highlighted = settings.highlight == Some(sm.geometry);
+                        if !visible && !highlighted {
+                            continue;
+                        }
+                        let mut base_color = sm.base_color;
+                        let painted = match sm.paint {
+                            Paint::Fixed(_) => None,
+                            Paint::Primary => Some(settings.paint[0]),
+                            Paint::Secondary => Some(settings.paint[1]),
+                        };
+                        if let Some(rgb) = painted {
+                            for (out, c) in base_color.iter_mut().zip(rgb) {
+                                *out = c as f32 / 255.0;
+                            }
+                        }
                         let use_tex = settings.show_textures
                             && !matches!(settings.mode, RenderMode::Solid | RenderMode::Normals)
                             && sm.texture.is_some();
@@ -899,8 +1083,9 @@ impl GlScene {
                             if use_tex { sm.texture } else { self.white_tex },
                         );
                         gl.uniform_1_i32(loc_use_tex.as_ref(), if use_tex { 1 } else { 0 });
-                        gl.uniform_4_f32_slice(loc_base.as_ref(), &sm.base_color);
+                        gl.uniform_4_f32_slice(loc_base.as_ref(), &base_color);
                         gl.uniform_1_f32(loc_spec.as_ref(), sm.specular);
+                        gl.uniform_1_f32(loc_highlight.as_ref(), if highlighted { settings.highlight_strength } else { 0.0 });
                         gl.bind_vertex_array(Some(sm.vao));
                         gl.draw_elements(glow::TRIANGLES, sm.index_count, glow::UNSIGNED_INT, 0);
                     }
@@ -923,6 +1108,11 @@ impl GlScene {
                         draw_pass(true, false);
                     }
                 }
+            }
+
+            if let Some(overlay) = &settings.overlay {
+                let camera = model_mat.inverse().transform_point3(cam_pos);
+                self.draw_overlay(gl, overlay, &mvp_model, camera);
             }
 
             // Optional screenshot capture

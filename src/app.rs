@@ -2,14 +2,17 @@ use crate::ai::{
     analyze_model_colors, probe_ollama_models, render_entry_thumbnail_rgb, score_entry_search,
     tag_thumbnail_with_ollama, AiCacheStore, AiRecord,
 };
+use crate::archive::{is_archive_path, safe_file_name, Archive, Source};
 use crate::cache::{
-    detect_samp_cache_dirs, format_bytes, index_single_file, scan_cache_folder, CacheEntry,
-    CacheIndex, FileKind, IndexResult, ModelCategory, TxdMatch,
+    archive_entries, detect_samp_cache_dirs, format_bytes, index_entry, scan_cache_folder,
+    CacheEntry, CacheIndex, FileKind, IndexResult, ModelCategory, TxdMatch,
 };
 use crate::config::AppConfig;
 use crate::export::{export_dff_obj, export_txd_textures_png, reveal_in_explorer, save_rgba_png};
 use crate::renderer::{GlScene, OrbitCamera, RenderMode, RenderSettings, BG_PRESETS};
+use crate::game;
 use crate::rw::dff::{parse_dff, DffModel};
+use crate::vehicle;
 use crate::rw::txd::{parse_txd, TxdArchive, TxdTexture};
 use crate::rw::{format_rw_version, parse_chunk_tree, ChunkNode};
 use egui::{
@@ -19,9 +22,14 @@ use egui::{
 use egui_phosphor::regular as ic;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
+
+mod editor;
+use editor::{Dialog, EditAction, Pending};
+mod model_editor;
+use model_editor::{EditSession, History};
 
 // Modern neutral dark palette (Linear / Blender / Raycast inspired)
 const BG_APP: Color32 = Color32::from_rgb(13, 15, 19);
@@ -48,6 +56,8 @@ enum FilterMode {
     All,
     Dff,
     Txd,
+    /// Other file types; only offered while an archive is open
+    Other,
     Favorites,
     Errors,
 }
@@ -64,6 +74,7 @@ enum SortMode {
 enum InspectorTab {
     General,
     Textures,
+    Edit,
     ChunkTree,
     Warnings,
 }
@@ -111,7 +122,10 @@ struct LoadedTxdState {
 
 pub struct SampCacheApp {
     config: AppConfig,
-    current_folder: Option<PathBuf>,
+    /// The open folder or .img file; `None` for an archive that was never saved
+    location: Option<PathBuf>,
+    /// GTA San Andreas folder the shared vehicle textures come from
+    game_dir: Option<PathBuf>,
     detected_cache_dirs: Vec<PathBuf>,
     entries: Vec<CacheEntry>,
     cache_index: CacheIndex,
@@ -140,6 +154,7 @@ pub struct SampCacheApp {
     index_rx: Option<Receiver<Vec<IndexResult>>>,
     indexed_count: usize,
     indexing_active: bool,
+    index_quiet: bool,
     index_cancel: Arc<std::sync::atomic::AtomicBool>,
 
     // Local AI indexing & tagging
@@ -177,13 +192,40 @@ pub struct SampCacheApp {
     sidebar_view_h: f32,
     cached_txd_candidates: Vec<TxdMatch>,
     cached_dff_users: Vec<TxdMatch>,
+
+    // IMG archive editing (see `editor`)
+    archive: Option<Archive>,
+    /// `archive_id`s the edit actions apply to
+    marked: HashSet<u64>,
+    mark_anchor: Option<u64>,
+    archive_note: String,
+    dialog: Option<Dialog>,
+    allow_close: bool,
+
+    // Model editing (see `model_editor`)
+    edit: Option<EditSession>,
+    /// `archive_id` of a model that cannot be edited, so it is not tried again every frame
+    edit_refused: Option<u64>,
+    edit_history: HashMap<u64, History>,
 }
 
 impl SampCacheApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_folder: Option<PathBuf>) -> Self {
-        install_fonts(&cc.egui_ctx);
-        apply_studio_theme(&cc.egui_ctx);
-        let config = AppConfig::load();
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_path: Option<PathBuf>) -> Self {
+        let mut app = Self::build(&cc.egui_ctx, AppConfig::load());
+        let usable = |p: &PathBuf| p.is_dir() || (p.is_file() && is_archive_path(p));
+        let start = initial_path
+            .filter(usable)
+            .or_else(|| app.config.last_folder.as_ref().map(PathBuf::from).filter(usable))
+            .or_else(|| app.detected_cache_dirs.first().cloned());
+        if let Some(path) = start {
+            app.open_location(path);
+        }
+        app
+    }
+
+    fn build(ctx: &egui::Context, config: AppConfig) -> Self {
+        install_fonts(ctx);
+        apply_studio_theme(ctx);
         let detected_cache_dirs = detect_samp_cache_dirs();
 
         let camera = OrbitCamera {
@@ -198,9 +240,10 @@ impl SampCacheApp {
             (false, false) => RenderMode::Solid,
         };
 
-        let mut app = Self {
+        Self {
             config,
-            current_folder: None,
+            location: None,
+            game_dir: None,
             detected_cache_dirs,
             entries: Vec::new(),
             cache_index: CacheIndex::default(),
@@ -223,6 +266,7 @@ impl SampCacheApp {
             index_rx: None,
             indexed_count: 0,
             indexing_active: false,
+            index_quiet: false,
             index_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ai_store: AiCacheStore::default(),
             ai_modal_open: false,
@@ -246,7 +290,7 @@ impl SampCacheApp {
             inspector_open: true,
             inspector_tab: InspectorTab::General,
             show_help_modal: false,
-            status_message: "Bir SA-MP cache klasörü seçerek başlayın.".to_string(),
+            status_message: "Bir cache klasörü ya da IMG arşivi açarak başlayın.".to_string(),
             status_is_error: false,
             list_needs_refresh: false,
             scroll_to_selected: None,
@@ -254,24 +298,54 @@ impl SampCacheApp {
             sidebar_view_h: 500.0,
             cached_txd_candidates: Vec::new(),
             cached_dff_users: Vec::new(),
-        };
-
-        let start_dir = initial_folder
-            .filter(|p| p.is_dir())
-            .or_else(|| {
-                app.config
-                    .last_folder
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_dir())
-            })
-            .or_else(|| app.detected_cache_dirs.first().cloned());
-
-        if let Some(dir) = start_dir {
-            app.open_folder(dir);
+            archive: None,
+            marked: HashSet::new(),
+            mark_anchor: None,
+            archive_note: String::new(),
+            dialog: None,
+            allow_close: false,
+            edit: None,
+            edit_refused: None,
+            edit_history: HashMap::new(),
         }
+    }
 
-        app
+    /// Folder to start file dialogs in.
+    fn location_dir(&self) -> Option<&Path> {
+        let loc = self.location.as_deref()?;
+        if self.archive.is_some() {
+            loc.parent()
+        } else {
+            Some(loc)
+        }
+    }
+
+    fn find_game(&mut self) {
+        let picked = self.config.game_dir.as_deref().map(Path::new);
+        self.game_dir = game::find_game_dir(picked, self.location.as_deref());
+    }
+
+    fn pick_game_dir(&mut self) {
+        let mut dialog = rfd::FileDialog::new().set_title("GTA San Andreas klasörünü seç");
+        if let Some(cur) = &self.game_dir {
+            dialog = dialog.set_directory(cur);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        if !game::is_game_dir(&dir) {
+            self.set_status(
+                "Bu klasörde models\\generic\\vehicle.txd yok; GTA San Andreas klasörünü seç.",
+                true,
+            );
+            return;
+        }
+        self.config.game_dir = Some(dir.to_string_lossy().into_owned());
+        self.config.save();
+        self.find_game();
+        if let Some(id) = self.selected_id {
+            self.select_entry(id);
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -279,9 +353,9 @@ impl SampCacheApp {
         self.status_is_error = is_error;
     }
 
-    fn open_folder_dialog(&mut self) {
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new().set_title("SA-MP Cache Klasörü Seç");
-        if let Some(ref cur) = self.current_folder {
+        if let Some(cur) = self.location_dir() {
             dialog = dialog.set_directory(cur);
         } else if let Some(first) = self.detected_cache_dirs.first() {
             if let Some(parent) = first.parent() {
@@ -289,33 +363,30 @@ impl SampCacheApp {
             }
         }
         if let Some(folder) = dialog.pick_folder() {
-            self.open_folder(folder);
+            self.request(Pending::Open(folder), ctx);
         }
     }
 
-    pub fn open_folder(&mut self, folder: PathBuf) {
-        self.index_cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.index_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    /// Opens a cache folder or an IMG archive. If the archive is unreadable, what is open stays.
+    fn open_location(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            let entries = scan_cache_folder(&path, self.config.recursive_scan);
+            self.install(Some(path), None, entries);
+            return;
+        }
+        match Archive::open(&path) {
+            Ok(archive) => {
+                let entries = archive_entries(&archive);
+                self.install(Some(path), Some(archive), entries);
+            }
+            Err(e) => self.dialog = Some(Dialog::Error(format!("{}\n{e}", path.display()))),
+        }
+    }
 
-        let entries = scan_cache_folder(&folder, self.config.recursive_scan);
-        let dff_count = entries.iter().filter(|e| e.kind == FileKind::Dff).count();
-        let txd_count = entries.iter().filter(|e| e.kind == FileKind::Txd).count();
-        let total = entries.len();
-
-        self.current_folder = Some(folder.clone());
-        self.config.push_recent(&folder.to_string_lossy());
-        self.ai_store = AiCacheStore::load(&folder);
-        self.ai_cancel
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.ai_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.ai_running = false;
-        self.ai_rx = None;
-        self.entries = entries;
-        self.cache_index.clear();
-        self.indexed_count = 0;
+    fn clear_preview(&mut self) {
         self.selected_id = None;
         self.pending_load = None;
+        self.load_rx = None;
         self.loaded_dff = None;
         self.loaded_txd = None;
         self.load_error = None;
@@ -326,6 +397,45 @@ impl SampCacheApp {
         if let Ok(mut scene) = self.gl_scene.lock() {
             scene.queue_clear();
         }
+    }
+
+    /// Replaces everything that is open with a new folder or archive.
+    fn install(
+        &mut self,
+        location: Option<PathBuf>,
+        archive: Option<Archive>,
+        entries: Vec<CacheEntry>,
+    ) {
+        let dff_count = entries.iter().filter(|e| e.kind == FileKind::Dff).count();
+        let txd_count = entries.iter().filter(|e| e.kind == FileKind::Txd).count();
+        let total = entries.len();
+
+        self.ai_store = AiCacheStore::default();
+        if let Some(path) = &location {
+            self.config.push_recent(&path.to_string_lossy());
+            self.ai_store = AiCacheStore::load(path);
+        }
+        let is_archive = archive.is_some();
+        self.location = location;
+        self.find_game();
+        self.archive = archive;
+        self.marked.clear();
+        self.mark_anchor = None;
+        self.archive_note.clear();
+        self.edit = None;
+        self.edit_refused = None;
+        self.edit_history.clear();
+        if !is_archive && self.filter_mode == FilterMode::Other {
+            self.filter_mode = FilterMode::All;
+        }
+        self.ai_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.ai_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.ai_running = false;
+        self.ai_rx = None;
+        self.entries = entries;
+        self.cache_index.clear();
+        self.clear_preview();
 
         self.refresh_filter();
         self.set_status(
@@ -336,55 +446,63 @@ impl SampCacheApp {
             false,
         );
 
+        self.start_indexing(false);
         if total > 0 {
-            let jobs: Vec<(usize, PathBuf, FileKind)> = self
-                .entries
+            // In list order, so the selection is visible at the top.
+            let first_dff = self
+                .filtered_ids
                 .iter()
-                .map(|e| (e.id, e.path.clone(), e.kind))
-                .collect();
-            let (tx, rx) = channel();
-            let cancel = Arc::clone(&self.index_cancel);
-            self.index_rx = Some(rx);
-            self.indexing_active = true;
-
-            std::thread::spawn(move || {
-                let mut txd_jobs = Vec::new();
-                let mut dff_jobs = Vec::new();
-                for j in jobs {
-                    if j.2 == FileKind::Txd {
-                        txd_jobs.push(j);
-                    } else {
-                        dff_jobs.push(j);
-                    }
-                }
-                txd_jobs.extend(dff_jobs);
-
-                for chunk in txd_jobs.chunks(96) {
-                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                    let results: Vec<IndexResult> = chunk
-                        .par_iter()
-                        .map(|(id, path, kind)| index_single_file(*id, path, *kind))
-                        .collect();
-                    if tx.send(results).is_err() {
-                        break;
-                    }
-                }
-            });
-
-            if let Some(first_dff) = self.entries.iter().find(|e| e.kind == FileKind::Dff) {
-                let id = first_dff.id;
-                self.select_entry(id);
-            } else if let Some(first) = self.entries.first() {
-                let id = first.id;
-                self.select_entry(id);
+                .find(|&&i| self.entries[i].kind == FileKind::Dff);
+            if let Some(&id) = first_dff.or(self.filtered_ids.first()) {
+                self.focus_entry(id);
             }
+        } else if is_archive {
+            self.set_status("Arşiv boş.", false);
         } else {
-            self.indexing_active = false;
-            self.index_rx = None;
             self.set_status("Bu klasörde .dff veya .txd dosyası bulunamadı.", true);
         }
+    }
+
+    /// Indexes the entries that are not indexed yet, replacing any run in progress.
+    /// `quiet` keeps the final summary out of the status bar.
+    fn start_indexing(&mut self, quiet: bool) {
+        self.index_cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.index_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.index_rx = None;
+        self.index_quiet = quiet;
+
+        let mut jobs: Vec<(usize, Source, FileKind)> = self
+            .entries
+            .iter()
+            .filter(|e| !e.indexed)
+            .map(|e| (e.id, e.source.clone(), e.kind))
+            .collect();
+        self.indexed_count = self.entries.len() - jobs.len();
+        self.indexing_active = !jobs.is_empty();
+        if jobs.is_empty() {
+            return;
+        }
+        // TXDs first, so models find their textures as soon as they are indexed.
+        jobs.sort_by_key(|j| j.2 != FileKind::Txd);
+
+        let (tx, rx) = channel();
+        let cancel = Arc::clone(&self.index_cancel);
+        self.index_rx = Some(rx);
+        std::thread::spawn(move || {
+            for chunk in jobs.chunks(96) {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let results: Vec<IndexResult> = chunk
+                    .par_iter()
+                    .map(|(id, source, kind)| index_entry(*id, source, *kind))
+                    .collect();
+                if tx.send(results).is_err() {
+                    break;
+                }
+            }
+        });
     }
 
     fn refresh_filter(&mut self) {
@@ -399,6 +517,7 @@ impl SampCacheApp {
                 FilterMode::All => true,
                 FilterMode::Dff => e.kind == FileKind::Dff,
                 FilterMode::Txd => e.kind == FileKind::Txd,
+                FilterMode::Other => e.kind == FileKind::Other,
                 FilterMode::Favorites => favs.contains(&e.name),
                 FilterMode::Errors => e.parse_error.is_some(),
             })
@@ -446,19 +565,17 @@ impl SampCacheApp {
 
         self.filtered_ids = scored.into_iter().map(|(id, _)| id).collect();
         self.list_needs_refresh = false;
+        // Hidden entries must not come back marked once the search is cleared.
+        self.marked = self.targets().into_iter().collect();
     }
 
     fn start_ai_indexing(&mut self) {
-        let Some(ref folder) = self.current_folder else {
-            return;
-        };
         if self.ai_running {
             return;
         }
         let use_ollama = self.ai_use_ollama && !self.ai_selected_model.is_empty();
         let endpoint = self.ai_endpoint.clone();
         let model_name = self.ai_selected_model.clone();
-        let folder_clone = folder.clone();
 
         // Build job list for DFF entries that aren't already fully analyzed for the selected mode
         let mut jobs = Vec::new();
@@ -475,16 +592,16 @@ impl SampCacheApp {
             if skip {
                 continue;
             }
-            let txd_paths: Vec<PathBuf> = self
+            let txds: Vec<Source> = self
                 .cache_index
                 .find_txds_for_dff(e, 4)
                 .into_iter()
-                .filter_map(|m| self.entries.get(m.entry_id).map(|te| te.path.clone()))
+                .filter_map(|m| self.entries.get(m.entry_id).map(|te| te.source.clone()))
                 .collect();
             jobs.push((
                 e.name.clone(),
-                e.path.clone(),
-                txd_paths,
+                e.source.clone(),
+                txds,
                 e.texture_names.clone(),
                 e.category,
                 existing.cloned().unwrap_or_default(),
@@ -519,11 +636,11 @@ impl SampCacheApp {
         std::thread::spawn(move || {
             let thumb_size = if use_ollama { 256 } else { 72 };
             if use_ollama {
-                for (name, path, txd_paths, tex_names, category, mut rec) in jobs {
+                for (name, source, txds, tex_names, category, mut rec) in jobs {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    if let Ok(rgb) = render_entry_thumbnail_rgb(&path, &txd_paths, thumb_size) {
+                    if let Ok(rgb) = render_entry_thumbnail_rgb(&source, &txds, thumb_size) {
                         rec.colors = analyze_model_colors(&rgb);
                         if let Ok((tags, caption)) = tag_thumbnail_with_ollama(
                             &endpoint,
@@ -551,17 +668,16 @@ impl SampCacheApp {
             } else {
                 // Fast pure-Rust color/thumbnail mode runs in parallel across all CPU cores
                 jobs.into_par_iter()
-                    .for_each(|(name, path, txd_paths, _tex_names, _category, mut rec)| {
+                    .for_each(|(name, source, txds, _tex_names, _category, mut rec)| {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                             return;
                         }
-                        if let Ok(rgb) = render_entry_thumbnail_rgb(&path, &txd_paths, thumb_size) {
+                        if let Ok(rgb) = render_entry_thumbnail_rgb(&source, &txds, thumb_size) {
                             rec.colors = analyze_model_colors(&rgb);
                         }
                         let _ = tx.send((name, rec));
                     });
             }
-            let _ = folder_clone;
         });
     }
 
@@ -578,33 +694,39 @@ impl SampCacheApp {
         self.refresh_relations(entry_id);
 
         let entry = self.entries[entry_id].clone();
+        if entry.kind == FileKind::Other {
+            self.clear_preview();
+            self.selected_id = Some(entry_id);
+            return;
+        }
         let auto_match = self.config.auto_match_txd;
 
-        let mut candidate_txds: Vec<(usize, PathBuf)> = Vec::new();
+        let mut candidate_txds: Vec<(usize, Source)> = Vec::new();
+        let mut own_txd: Option<(usize, Source)> = None;
         if entry.kind == FileKind::Dff && auto_match {
             if let Some(same_stem) = self
                 .entries
                 .iter()
                 .find(|e| e.kind == FileKind::Txd && e.stem.eq_ignore_ascii_case(&entry.stem))
             {
-                candidate_txds.push((same_stem.id, same_stem.path.clone()));
+                own_txd = Some((same_stem.id, same_stem.source.clone()));
             }
             for m in self.cache_index.find_txds_for_dff(&entry, 6) {
-                if !candidate_txds.iter().any(|(id, _)| *id == m.entry_id) {
+                if own_txd.as_ref().map(|(id, _)| *id) != Some(m.entry_id) {
                     if let Some(te) = self.entries.get(m.entry_id) {
-                        candidate_txds.push((te.id, te.path.clone()));
+                        candidate_txds.push((te.id, te.source.clone()));
                     }
                 }
             }
         }
 
-        let tex_lookup_paths: HashMap<String, PathBuf> =
+        let tex_lookup: HashMap<String, (usize, Source)> =
             if entry.kind == FileKind::Dff && auto_match {
                 let mut map = HashMap::new();
                 for tname in &entry.texture_names {
                     if let Some(txd_id) = self.cache_index.find_txd_for_texture(tname) {
                         if let Some(te) = self.entries.get(txd_id) {
-                            map.insert(tname.to_ascii_lowercase(), te.path.clone());
+                            map.insert(tname.to_ascii_lowercase(), (te.id, te.source.clone()));
                         }
                     }
                 }
@@ -613,11 +735,12 @@ impl SampCacheApp {
                 HashMap::new()
             };
 
+        let game_dir = self.game_dir.clone().filter(|_| auto_match);
         let (tx, rx) = channel();
         self.load_rx = Some(rx);
 
         std::thread::spawn(move || {
-            let bytes = match std::fs::read(&entry.path) {
+            let bytes = match entry.source.read() {
                 Ok(b) => b,
                 Err(e) => {
                     let res = match entry.kind {
@@ -629,7 +752,7 @@ impl SampCacheApp {
                             matched_tex_count: 0,
                             chunk_tree: Vec::new(),
                         },
-                        FileKind::Txd => LoadResult::Txd {
+                        FileKind::Txd | FileKind::Other => LoadResult::Txd {
                             entry_id,
                             archive: Err(format!("Dosya okunamadı: {}", e)),
                             chunk_tree: Vec::new(),
@@ -656,15 +779,35 @@ impl SampCacheApp {
                             .map(|t| t.to_ascii_lowercase())
                             .collect();
 
-                        let mut loaded_paths = HashSet::<PathBuf>::new();
-                        for (tid, tpath) in candidate_txds {
+                        let mut tried = HashSet::<usize>::new();
+                        // Same order as the game: the model's own TXD, then the shared
+                        // textures (None). Other TXDs are only a guess.
+                        let order = own_txd
+                            .into_iter()
+                            .map(Some)
+                            .chain([None])
+                            .chain(candidate_txds.into_iter().map(Some));
+                        for step in order {
                             if required.iter().all(|k| textures.contains_key(k)) {
                                 break;
                             }
-                            if !loaded_paths.insert(tpath.clone()) {
+                            let Some((tid, source)) = step else {
+                                if let Some(dir) = &game_dir {
+                                    let shared = game::shared_textures(dir);
+                                    for key in &required {
+                                        if let (false, Some(tex)) =
+                                            (textures.contains_key(key), shared.get(key))
+                                        {
+                                            textures.insert(key.clone(), tex.clone());
+                                        }
+                                    }
+                                }
+                                continue;
+                            };
+                            if !tried.insert(tid) {
                                 continue;
                             }
-                            if let Ok(tbytes) = std::fs::read(&tpath) {
+                            if let Ok(tbytes) = source.read() {
                                 if let Ok(archive) = parse_txd(&tbytes) {
                                     let mut used_any = false;
                                     for tex in archive.textures {
@@ -685,9 +828,9 @@ impl SampCacheApp {
                             if textures.contains_key(req_key) {
                                 continue;
                             }
-                            if let Some(tpath) = tex_lookup_paths.get(req_key) {
-                                if loaded_paths.insert(tpath.clone()) {
-                                    if let Ok(tbytes) = std::fs::read(tpath) {
+                            if let Some((tid, source)) = tex_lookup.get(req_key) {
+                                if tried.insert(*tid) {
+                                    if let Ok(tbytes) = source.read() {
                                         if let Ok(archive) = parse_txd(&tbytes) {
                                             for tex in archive.textures {
                                                 let k = tex.name.to_ascii_lowercase();
@@ -695,6 +838,9 @@ impl SampCacheApp {
                                                     && !textures.contains_key(&k)
                                                 {
                                                     textures.insert(k, tex);
+                                                    if !loaded_txd_ids.contains(tid) {
+                                                        loaded_txd_ids.push(*tid);
+                                                    }
                                                 }
                                             }
                                         }
@@ -716,7 +862,7 @@ impl SampCacheApp {
                         chunk_tree,
                     });
                 }
-                FileKind::Txd => {
+                FileKind::Txd | FileKind::Other => {
                     let archive_res = parse_txd(&bytes).map_err(|e| e.message);
                     let _ = tx.send(LoadResult::Txd {
                         entry_id,
@@ -728,7 +874,8 @@ impl SampCacheApp {
         });
     }
 
-    fn reload_dff_with_txd(&mut self, txd_path: PathBuf, txd_id: Option<usize>) {
+    /// `txd_id` is the list entry the TXD comes from; `None` for a file picked by hand.
+    fn reload_dff_with_txd(&mut self, txd_path: PathBuf, source: Source, txd_id: Option<usize>) {
         let Some(ref dff_state) = self.loaded_dff else {
             return;
         };
@@ -738,7 +885,7 @@ impl SampCacheApp {
         let mut textures = dff_state.textures.clone();
         let mut loaded_txd_ids = dff_state.loaded_txd_ids.clone();
 
-        match std::fs::read(&txd_path) {
+        match source.read() {
             Ok(bytes) => match parse_txd(&bytes) {
                 Ok(archive) => {
                     let mut count = 0usize;
@@ -806,6 +953,28 @@ impl SampCacheApp {
                     self.cache_index.find_dffs_for_txd(entry, &self.entries, 24);
                 self.cached_txd_candidates.clear();
             }
+            FileKind::Other => {
+                self.cached_txd_candidates.clear();
+                self.cached_dff_users.clear();
+            }
+        }
+    }
+
+    /// A model opened before indexing finished may have found none of its TXDs.
+    fn retry_missing_textures(&mut self, id: usize) {
+        let Some(dff) = self.loaded_dff.as_ref().filter(|d| d.entry_id == id) else {
+            return;
+        };
+        let missing = dff
+            .model
+            .texture_names
+            .iter()
+            .any(|n| {
+                !dff.textures.contains_key(&n.to_ascii_lowercase())
+                    && self.cache_index.find_txd_for_texture(n).is_some()
+            });
+        if missing && self.config.auto_match_txd && self.manual_txd_override.is_none() {
+            self.select_entry(id);
         }
     }
 
@@ -820,26 +989,7 @@ impl SampCacheApp {
                         for res in batch {
                             self.indexed_count += 1;
                             if let Some(entry) = self.entries.get_mut(res.id) {
-                                entry.indexed = true;
-                                entry.parse_error = res.parse_error;
-                                entry.rw_version = res.rw_version;
-                                entry.textures_lower = res
-                                    .texture_names
-                                    .iter()
-                                    .map(|s| s.to_lowercase())
-                                    .collect();
-                                entry.texture_names = res.texture_names;
-                                entry.frames_lower = res
-                                    .frame_names
-                                    .iter()
-                                    .map(|s| s.to_lowercase())
-                                    .collect();
-                                entry.frame_names = res.frame_names;
-                                entry.category = res.category;
-                                entry.vertex_count = res.vertex_count;
-                                entry.triangle_count = res.triangle_count;
-                                entry.geometry_count = res.geometry_count;
-                                entry.texture_count = res.texture_count;
+                                entry.set_index(res);
                                 self.cache_index.insert_entry(entry);
                             }
                         }
@@ -861,16 +1011,19 @@ impl SampCacheApp {
                 .iter()
                 .filter(|e| e.parse_error.is_some())
                 .count();
-            self.set_status(
-                format!(
-                    "İndeksleme hazır: {} dosya ({} hatalı).",
-                    self.entries.len(),
-                    err_count
-                ),
-                false,
-            );
+            if !self.index_quiet {
+                self.set_status(
+                    format!(
+                        "İndeksleme hazır: {} dosya ({} hatalı).",
+                        self.entries.len(),
+                        err_count
+                    ),
+                    false,
+                );
+            }
             if let Some(id) = self.selected_id {
                 self.refresh_relations(id);
+                self.retry_missing_textures(id);
             }
             self.list_needs_refresh = true;
         } else if received_any {
@@ -1065,7 +1218,7 @@ impl SampCacheApp {
                 self.list_needs_refresh = true;
             }
             if self.ai_done % 25 == 0 {
-                if let Some(ref folder) = self.current_folder {
+                if let Some(ref folder) = self.location {
                     self.ai_store.save(folder);
                 }
             }
@@ -1074,7 +1227,7 @@ impl SampCacheApp {
         if ai_finished {
             self.ai_running = false;
             self.ai_rx = None;
-            if let Some(ref folder) = self.current_folder {
+            if let Some(ref folder) = self.location {
                 self.ai_store.save(folder);
             }
             self.set_status(
@@ -1086,17 +1239,55 @@ impl SampCacheApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        let typing = ctx.wants_keyboard_input();
-
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::O)) {
-            self.open_folder_dialog();
+        if self.dialog.is_some() {
             return;
         }
-        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F)) {
-            self.focus_search_next = true;
+        let typing = ctx.wants_keyboard_input();
+        let (ctrl, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+
+        // Ctrl combinations never fall through to the single-key view shortcuts.
+        if ctrl {
+            if pressed(Key::O) && shift {
+                self.open_archive_dialog(ctx);
+            } else if pressed(Key::O) {
+                self.open_folder_dialog(ctx);
+            } else if pressed(Key::F) {
+                self.focus_search_next = true;
+            } else if pressed(Key::S) {
+                self.run_edit(if shift { EditAction::SaveAs } else { EditAction::Save });
+            } else if pressed(Key::A) && !typing {
+                self.mark_all_visible();
+            } else if self.editing_model() && !typing {
+                if pressed(Key::Y) || (pressed(Key::Z) && shift) {
+                    self.redo_edit();
+                } else if pressed(Key::Z) {
+                    self.undo_edit();
+                }
+            }
             return;
         }
         if typing {
+            return;
+        }
+        if pressed(Key::F2) {
+            self.run_edit(EditAction::Rename);
+            return;
+        }
+        // While a model is edited, Delete is about its parts and never removes the whole file
+        if self.editing_model() {
+            if pressed(Key::Delete) {
+                if self.part_selected() {
+                    self.remove_selected_part();
+                }
+                return;
+            }
+            if pressed(Key::Escape) {
+                self.escape_edit();
+            }
+        }
+        if pressed(Key::Delete) {
+            self.run_edit(EditAction::Delete);
             return;
         }
 
@@ -1189,6 +1380,7 @@ impl SampCacheApp {
         let target_id = self.filtered_ids[next_pos];
         if self.selected_id != Some(target_id) {
             self.selected_id = Some(target_id);
+            self.mark_only(target_id);
             self.model_rot_deg = default_rot_for_category(self.entries[target_id].category);
             self.refresh_relations(target_id);
             self.scroll_to_selected = Some(delta);
@@ -1214,45 +1406,50 @@ impl SampCacheApp {
 
                     // Minimal brand icon + title
                     ui.label(RichText::new(ic::CUBE).size(20.0).color(ACCENT));
-                    ui.label(
-                        RichText::new("SA-MP Cache Viewer")
-                            .size(14.5)
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
+                    // The minimum window is too narrow for the title next to all the buttons
+                    if ui.available_width() > 1150.0 {
+                        ui.label(
+                            RichText::new("SA-MP Cache Viewer")
+                                .size(14.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(2.0);
+                    }
 
-                    ui.add_space(6.0);
-                    ui.separator();
-                    ui.add_space(2.0);
-
-                    // Folder picker
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(format!("{}  Klasör Aç", ic::FOLDER_OPEN))
-                                    .size(12.5)
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .fill(BG_ELEVATED)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(0.0, 30.0)),
-                        )
-                        .on_hover_text("Önbellek klasörü seç (Ctrl+O)")
+                    if bar_button(ui, &format!("{}  Klasör Aç", ic::FOLDER_OPEN), false)
+                        .on_hover_text("Cache klasörü seç (Ctrl+O)")
                         .clicked()
                     {
-                        self.open_folder_dialog();
+                        self.open_folder_dialog(ctx);
+                    }
+                    if bar_button(ui, &format!("{}  IMG Aç", ic::FILE_ARCHIVE), false)
+                        .on_hover_text("IMG arşivi aç ve düzenle (Ctrl+Shift+O)")
+                        .clicked()
+                    {
+                        self.open_archive_dialog(ctx);
+                    }
+                    if bar_button(ui, ic::PLUS, false)
+                        .on_hover_text("Yeni, boş IMG arşivi")
+                        .clicked()
+                    {
+                        self.request(Pending::NewArchive, ctx);
                     }
 
                     // Server switcher — uniform 30px height and border matching neighbors
                     if !self.detected_cache_dirs.is_empty() || !self.config.recent_folders.is_empty()
                     {
                         let current_label = self
-                            .current_folder
+                            .location
                             .as_ref()
                             .and_then(|p| p.file_name())
                             .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Sunucu Seç".to_string());
+                            .unwrap_or_else(|| {
+                                let new = self.archive.is_some();
+                                if new { "Yeni arşiv" } else { "Sunucu Seç" }.to_string()
+                            });
 
                         ui.scope(|ui| {
                             let v = ui.visuals_mut();
@@ -1282,7 +1479,7 @@ impl SampCacheApp {
                                                 .file_name()
                                                 .map(|n| n.to_string_lossy().to_string())
                                                 .unwrap_or_else(|| p.display().to_string());
-                                            let is_cur = self.current_folder.as_ref() == Some(&p);
+                                            let is_cur = self.location.as_ref() == Some(&p);
                                             if ui
                                                 .selectable_label(
                                                     is_cur,
@@ -1290,28 +1487,35 @@ impl SampCacheApp {
                                                 )
                                                 .clicked()
                                             {
-                                                self.open_folder(p);
+                                                self.request(Pending::Open(p), ctx);
                                             }
                                         }
                                         ui.separator();
                                     }
                                     if !self.config.recent_folders.is_empty() {
                                         ui.label(
-                                            RichText::new("SON KLASÖRLER")
+                                            RichText::new("SON AÇILANLAR")
                                                 .size(10.0)
                                                 .strong()
                                                 .color(TEXT_DIM),
                                         );
                                         for rf in self.config.recent_folders.clone() {
                                             let p = PathBuf::from(&rf);
-                                            let is_cur = self.current_folder.as_ref() == Some(&p);
+                                            let is_cur = self.location.as_ref() == Some(&p);
+                                            let icon = if is_archive_path(&p) {
+                                                ic::FILE_ARCHIVE
+                                            } else {
+                                                ic::FOLDER
+                                            };
                                             if ui
-                                                .selectable_label(is_cur, rf.clone())
+                                                .selectable_label(is_cur, format!("{icon}  {rf}"))
                                                 .on_hover_text(&rf)
                                                 .clicked()
                                             {
-                                                if p.is_dir() {
-                                                    self.open_folder(p);
+                                                if p.exists() {
+                                                    self.request(Pending::Open(p), ctx);
+                                                } else {
+                                                    self.set_status(format!("Artık yok: {rf}"), true);
                                                 }
                                             }
                                         }
@@ -1333,11 +1537,11 @@ impl SampCacheApp {
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(30.0, 30.0)),
                         )
-                        .on_hover_text("Klasörü yeniden tara")
+                        .on_hover_text("Diskten yeniden oku")
                         .clicked()
                     {
-                        if let Some(dir) = self.current_folder.clone() {
-                            self.open_folder(dir);
+                        if let Some(path) = self.location.clone() {
+                            self.request(Pending::Open(path), ctx);
                         }
                     }
 
@@ -1411,8 +1615,8 @@ impl SampCacheApp {
                                         if ui.checkbox(&mut rec, RichText::new(" Alt klasörleri tara").size(12.0)).changed() {
                                             self.config.recursive_scan = rec;
                                             self.config.save();
-                                            if let Some(dir) = self.current_folder.clone() {
-                                                self.open_folder(dir);
+                                            if let Some(dir) = self.location.clone().filter(|_| self.archive.is_none()) {
+                                                self.open_location(dir);
                                             }
                                         }
                                         let mut auto_m = self.config.auto_match_txd;
@@ -1432,6 +1636,28 @@ impl SampCacheApp {
                                         if ui.checkbox(&mut axes, RichText::new(" XYZ eksenlerini göster").size(12.0)).changed() {
                                             self.config.show_axes = axes;
                                             self.config.save();
+                                        }
+
+                                        ui.add_space(2.0);
+                                        ui.separator();
+                                        ui.add_space(1.0);
+                                        ui.label(
+                                            RichText::new("OYUN KLASÖRÜ (ORTAK DOKULAR)")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(TEXT_DIM),
+                                        );
+                                        let dir = match &self.game_dir {
+                                            Some(d) => d.display().to_string(),
+                                            None => "Bulunamadı".to_string(),
+                                        };
+                                        ui.label(RichText::new(dir).size(11.5).color(TEXT_MUTED));
+                                        if ui
+                                            .button(RichText::new("Klasör seç...").size(12.0))
+                                            .clicked()
+                                        {
+                                            self.pick_game_dir();
+                                            ui.close_menu();
                                         }
 
                                         ui.add_space(2.0);
@@ -1518,11 +1744,17 @@ impl SampCacheApp {
                                 {
                                     let mut copied = 0usize;
                                     for e in &self.entries {
-                                        if self.config.favorites.contains(&e.name)
-                                            && std::fs::copy(&e.path, dest.join(&e.name)).is_ok()
-                                        {
-                                            copied += 1;
+                                        if !self.config.favorites.contains(&e.name) {
+                                            continue;
                                         }
+                                        let target = dest.join(safe_file_name(&e.name));
+                                        let ok = match &e.source {
+                                            Source::Disk(path) => std::fs::copy(path, target).is_ok(),
+                                            other => other
+                                                .read()
+                                                .is_ok_and(|b| std::fs::write(target, b).is_ok()),
+                                        };
+                                        copied += ok as usize;
                                     }
                                     self.set_status(
                                         format!(
@@ -1593,53 +1825,24 @@ impl SampCacheApp {
 
                 ui.add_space(6.0);
 
-                // Symmetrical model category filter strip (auto-detected from RenderWare frames/textures)
-                ui.horizontal(|ui| {
-                    let gap = 4.0_f32;
-                    let count = 4.0_f32;
-                    let chip_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(40.0);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (cat, label) in [
-                        (None, "Hepsi"),
-                        (Some(ModelCategory::Skin), "Skin"),
-                        (Some(ModelCategory::Vehicle), "Araç"),
-                        (Some(ModelCategory::Weapon), "Silah"),
-                    ] {
-                        let active = self.category_filter == cat;
-                        let fg = if active { Color32::WHITE } else { TEXT_DIM };
-                        let btn = egui::Button::new(RichText::new(label).size(11.0).color(fg))
-                            .fill(if active { BG_SELECTED } else { BG_APP })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if active { ACCENT } else { BORDER },
-                            ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(Vec2::new(chip_w, 22.0));
-                        if ui.add(btn).clicked() {
-                            self.category_filter = cat;
-                            if cat.is_some() && self.filter_mode == FilterMode::Txd {
-                                self.filter_mode = FilterMode::Dff;
-                            }
-                            self.refresh_filter();
-                        }
-                    }
-                });
-
-                ui.add_space(8.0);
-
                 // Clean symmetrical segmented filter tabs filling full sidebar width
                 ui.horizontal(|ui| {
+                    let mut modes = vec![
+                        (FilterMode::All, "Tümü"),
+                        (FilterMode::Dff, "DFF"),
+                        (FilterMode::Txd, "TXD"),
+                        (FilterMode::Favorites, ic::STAR),
+                        (FilterMode::Errors, ic::WARNING),
+                    ];
+                    if self.archive.is_some() {
+                        modes.insert(3, (FilterMode::Other, "Diğer"));
+                    }
                     let gap = 4.0_f32;
-                    let count = 5.0_f32;
+                    let count = modes.len() as f32;
                     let chip_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(32.0);
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (mode, label) in [
-                        (FilterMode::All, "Tümü".to_string()),
-                        (FilterMode::Dff, "DFF".to_string()),
-                        (FilterMode::Txd, "TXD".to_string()),
-                        (FilterMode::Favorites, ic::STAR.to_string()),
-                        (FilterMode::Errors, ic::WARNING.to_string()),
-                    ] {
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    for (mode, label) in modes {
                         let active = self.filter_mode == mode;
                         let fg = if active { Color32::WHITE } else { TEXT_MUTED };
                         let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
@@ -1683,7 +1886,9 @@ impl SampCacheApp {
                             .min_size(Vec2::new(chip_w, 22.0));
                         if ui.add(btn).clicked() {
                             self.category_filter = cat;
-                            if cat.is_some() && self.filter_mode == FilterMode::Txd {
+                            if cat.is_some()
+                                && matches!(self.filter_mode, FilterMode::Txd | FilterMode::Other)
+                            {
                                 self.filter_mode = FilterMode::Dff;
                             }
                             self.refresh_filter();
@@ -1764,6 +1969,9 @@ impl SampCacheApp {
                 let total_rows = self.filtered_ids.len();
                 let mut clicked_id = None;
                 let mut toggle_fav_name = None;
+                let mut context_id = None;
+                let mut menu_action = None;
+                let marked_count = self.marked.len();
 
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -1811,6 +2019,7 @@ impl SampCacheApp {
                             let id = self.filtered_ids[row_idx];
                             let entry = &self.entries[id];
                             let is_selected = self.selected_id == Some(id);
+                            let is_marked = entry.archive_id.is_some_and(|a| self.marked.contains(&a));
                             let is_fav = self.config.is_favorite(&entry.name);
 
                             let (outer_rect, resp) = ui.allocate_exact_size(
@@ -1822,8 +2031,29 @@ impl SampCacheApp {
                             if resp.clicked() {
                                 clicked_id = Some(id);
                             }
+                            if entry.archive_id.is_some() {
+                                if resp.secondary_clicked() && !is_marked {
+                                    context_id = Some(id);
+                                }
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(170.0);
+                                    let single = marked_count <= 1;
+                                    for (action, icon, label, on) in [
+                                        (EditAction::Extract, ic::DOWNLOAD_SIMPLE, "Çıkar...", true),
+                                        (EditAction::Replace, ic::SWAP, "Değiştir...", single),
+                                        (EditAction::Rename, ic::PENCIL_SIMPLE, "Yeniden adlandır", single),
+                                        (EditAction::Delete, ic::TRASH, "Sil", true),
+                                    ] {
+                                        let button = egui::Button::new(format!("{icon}  {label}"));
+                                        if ui.add_enabled(on, button).clicked() {
+                                            menu_action = Some(action);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
 
-                            let bg = if is_selected {
+                            let bg = if is_selected || is_marked {
                                 BG_SELECTED
                             } else if resp.hovered() {
                                 BG_HOVER
@@ -1844,6 +2074,7 @@ impl SampCacheApp {
                             let (badge_bg, badge_fg, badge_icon) = match entry.kind {
                                 FileKind::Dff => (DFF_BG, DFF_FG, ic::CUBE),
                                 FileKind::Txd => (TXD_BG, TXD_FG, ic::IMAGE),
+                                FileKind::Other => (BG_ELEVATED, TEXT_MUTED, ic::FILE),
                             };
                             let badge_rect = egui::Rect::from_min_size(
                                 rect.min + Vec2::new(10.0, 7.0),
@@ -1873,7 +2104,7 @@ impl SampCacheApp {
                                 },
                             );
 
-                            let sub = if entry.parse_error.is_some() {
+                            let mut sub = if entry.parse_error.is_some() {
                                 format!("{} · Hatalı", format_bytes(entry.size_bytes))
                             } else if entry.indexed {
                                 match entry.kind {
@@ -1895,10 +2126,18 @@ impl SampCacheApp {
                                         format_bytes(entry.size_bytes),
                                         entry.texture_count
                                     ),
+                                    FileKind::Other => format!(
+                                        "{} · {}",
+                                        entry.type_label(),
+                                        format_bytes(entry.size_bytes)
+                                    ),
                                 }
                             } else {
                                 format!("{} · {}", entry.kind.label(), format_bytes(entry.size_bytes))
                             };
+                            if entry.source.is_unsaved() {
+                                sub.push_str(" · kaydedilmedi");
+                            }
                             ui.painter().text(
                                 egui::pos2(text_x, rect.min.y + 29.0),
                                 egui::Align2::LEFT_CENTER,
@@ -1942,7 +2181,13 @@ impl SampCacheApp {
                     }
                 }
                 if let Some(id) = clicked_id {
-                    self.select_entry(id);
+                    self.click_entry(id, ctx.input(|i| i.modifiers));
+                }
+                if let Some(id) = context_id {
+                    self.focus_entry(id);
+                }
+                if let Some(action) = menu_action {
+                    self.run_edit(action);
                 }
             });
     }
@@ -1965,18 +2210,20 @@ impl SampCacheApp {
                 // Clean symmetrical tab strip filling full inspector width
                 ui.horizontal(|ui| {
                     let gap = 4.0_f32;
-                    let count = 4.0_f32;
-                    let tab_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(48.0);
+                    let count = 5.0_f32;
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    let tab_w = ((ui.available_width() - gap * (count - 1.0)) / count).max(40.0);
                     ui.spacing_mut().item_spacing.x = gap;
-                    for (tab, icon, label) in [
-                        (InspectorTab::General, ic::INFO, "Genel"),
-                        (InspectorTab::Textures, ic::IMAGE, "Doku"),
-                        (InspectorTab::ChunkTree, ic::TREE_STRUCTURE, "RW"),
-                        (InspectorTab::Warnings, ic::WARNING, "Uyarı"),
+                    for (tab, label) in [
+                        (InspectorTab::General, "Genel"),
+                        (InspectorTab::Edit, "Düzenle"),
+                        (InspectorTab::Textures, "Doku"),
+                        (InspectorTab::ChunkTree, "RW"),
+                        (InspectorTab::Warnings, "Uyarı"),
                     ] {
                         let active = self.inspector_tab == tab;
                         let btn = egui::Button::new(
-                            RichText::new(format!("{} {}", icon, label))
+                            RichText::new(label)
                                 .size(11.0)
                                 .color(if active { Color32::WHITE } else { TEXT_MUTED }),
                         )
@@ -2003,10 +2250,12 @@ impl SampCacheApp {
                 let entry = self.entries[sel_id].clone();
 
                 ScrollArea::vertical()
+                    .drag_to_scroll(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.inspector_tab {
                         InspectorTab::General => self.draw_inspector_general(ui, &entry),
                         InspectorTab::Textures => self.draw_inspector_textures(ui, &entry),
+                        InspectorTab::Edit => self.draw_model_editor(ui, &entry),
                         InspectorTab::ChunkTree => self.draw_inspector_chunks(ui),
                         InspectorTab::Warnings => self.draw_inspector_warnings(ui),
                     });
@@ -2021,7 +2270,7 @@ impl SampCacheApp {
             .min_col_width(92.0)
             .show(ui, |ui| {
                 kv_row(ui, "Dosya", &entry.name);
-                kv_row(ui, "Tip", entry.kind.label());
+                kv_row(ui, "Tip", &entry.type_label());
                 kv_row(ui, "Boyut", &format_bytes(entry.size_bytes));
                 if let Some(ref dff) = self.loaded_dff {
                     if dff.entry_id == entry.id {
@@ -2146,7 +2395,7 @@ impl SampCacheApp {
                         if let Some(r) = self.ai_store.records.get_mut(&entry.name) {
                             r.tags.retain(|t| t != &rm);
                         }
-                        if let Some(ref folder) = self.current_folder {
+                        if let Some(ref folder) = self.location {
                             self.ai_store.save(folder);
                         }
                     }
@@ -2175,7 +2424,8 @@ impl SampCacheApp {
                 .font(FontId::proportional(11.0))
                 .margin(egui::Margin::symmetric(6, 3))
                 .hint_text("Etiket ekle (örn: fbi)...")
-                .desired_width(ui.available_width() - 36.0);
+                // Leaves room for the "+" button; overflowing would widen the panel every frame
+                .desired_width(ui.available_width() - 48.0);
             let resp = ui.add(te);
             let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             if (ui.button("+").clicked() || enter) && !self.ai_new_tag.trim().is_empty() {
@@ -2189,7 +2439,7 @@ impl SampCacheApp {
                     r.tags.push(tag);
                 }
                 self.ai_new_tag.clear();
-                if let Some(ref folder) = self.current_folder {
+                if let Some(ref folder) = self.location {
                     self.ai_store.save(folder);
                 }
                 self.list_needs_refresh = true;
@@ -2244,7 +2494,11 @@ impl SampCacheApp {
                 )
                 .clicked()
             {
-                reveal_in_explorer(&entry.path);
+                // For archive entries this shows the .img itself.
+                match (&entry.source, &self.location) {
+                    (Source::Disk(path), _) | (_, Some(path)) => reveal_in_explorer(path),
+                    _ => self.set_status("Arşiv henüz kaydedilmedi.", true),
+                }
             }
             if ui
                 .add(
@@ -2276,11 +2530,11 @@ impl SampCacheApp {
                     let mut d = rfd::FileDialog::new()
                         .set_title("TXD Dosyası Seç")
                         .add_filter("RenderWare TXD", &["txd"]);
-                    if let Some(ref folder) = self.current_folder {
+                    if let Some(folder) = self.location_dir() {
                         d = d.set_directory(folder);
                     }
                     if let Some(p) = d.pick_file() {
-                        self.reload_dff_with_txd(p, None);
+                        self.reload_dff_with_txd(p.clone(), Source::Disk(p), None);
                     }
                 }
 
@@ -2321,10 +2575,10 @@ impl SampCacheApp {
                                 .on_hover_text("Bu TXD'yi modele uygula")
                                 .clicked()
                             {
-                                self.reload_dff_with_txd(te.path.clone(), Some(te.id));
+                                self.reload_dff_with_txd(te.path.clone(), te.source.clone(), Some(te.id));
                             }
                             if icon_button(ui, ic::ARROW_RIGHT, "TXD galerisini aç", false) {
-                                self.select_entry(te.id);
+                                self.focus_entry(te.id);
                             }
                         });
                     }
@@ -2392,11 +2646,14 @@ impl SampCacheApp {
                                 .on_hover_text("3D modeli aç")
                                 .clicked()
                             {
-                                self.select_entry(de.id);
+                                self.focus_entry(de.id);
                             }
                         });
                     }
                 }
+            }
+            FileKind::Other => {
+                ui.label(RichText::new("Bu dosya türünde doku yok.").small().color(TEXT_MUTED));
             }
         }
     }
@@ -2468,6 +2725,7 @@ impl SampCacheApp {
                                 let (icon, col) = match entry.kind {
                                     FileKind::Dff => (ic::CUBE, DFF_FG),
                                     FileKind::Txd => (ic::IMAGE, TXD_FG),
+                                    FileKind::Other => (ic::FILE, TEXT_MUTED),
                                 };
                                 ui.label(RichText::new(icon).size(16.0).color(col));
                                 ui.label(
@@ -2551,14 +2809,35 @@ impl SampCacheApp {
                                 // Right-aligned export actions
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if entry.kind == FileKind::Dff {
+                                        let editing = self.editing_model();
+                                        let edit_button = egui::Button::new(format!(
+                                            "{}  Düzenle",
+                                            ic::PENCIL_SIMPLE
+                                        ))
+                                        .fill(if editing { ACCENT } else { ACCENT_SOFT })
+                                        .stroke(Stroke::new(1.0_f32, ACCENT))
+                                        .corner_radius(CornerRadius::same(6));
+                                        if ui
+                                            .add(edit_button)
+                                            .on_hover_text("Parçaları ve malzemeleri düzenle")
+                                            .clicked()
+                                        {
+                                            self.inspector_open = true;
+                                            self.inspector_tab = if editing {
+                                                InspectorTab::General
+                                            } else {
+                                                InspectorTab::Edit
+                                            };
+                                        }
+
                                         if ui
                                             .add(
                                                 egui::Button::new(format!(
                                                     "{}  OBJ Aktar",
                                                     ic::EXPORT
                                                 ))
-                                                .fill(ACCENT_SOFT)
-                                                .stroke(Stroke::new(1.0_f32, ACCENT))
+                                                .fill(BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, BORDER))
                                                 .corner_radius(CornerRadius::same(6)),
                                             )
                                             .on_hover_text(
@@ -2619,7 +2898,7 @@ impl SampCacheApp {
                                                 self.pending_screenshot = Some(path);
                                             }
                                         }
-                                    } else if ui
+                                    } else if entry.kind == FileKind::Txd && ui
                                         .add(
                                             egui::Button::new(format!(
                                                 "{}  Tümünü PNG Aktar",
@@ -2690,6 +2969,19 @@ impl SampCacheApp {
                     self.draw_3d_viewport(ui, ctx, avail);
                 } else if self.loaded_txd.is_some() {
                     self.draw_txd_gallery(ui);
+                } else if self.selected_id.is_some() {
+                    let top_pad = ((avail.y - 104.0) * 0.5).max(0.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(top_pad);
+                        ui.label(RichText::new(ic::FILE).size(38.0).color(TEXT_DIM));
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("Bu dosya türünün önizlemesi yok").size(15.0).strong());
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Yine de çıkarabilir, değiştirebilir ya da silebilirsin.")
+                                .color(TEXT_MUTED),
+                        );
+                    });
                 } else {
                     let top_pad = ((avail.y - 120.0) * 0.5).max(0.0);
                     ui.vertical_centered(|ui| {
@@ -2704,8 +2996,12 @@ impl SampCacheApp {
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Bir cache klasörü seçin veya listeden bir model açın.")
-                                .color(TEXT_MUTED),
+                            RichText::new(if self.archive.is_some() {
+                                "Arşiv boş. Dosyaları buraya sürükleyip bırakabilirsin."
+                            } else {
+                                "Üstten bir cache klasörü ya da IMG arşivi aç; buraya sürükleyip bırakmak da olur."
+                            })
+                            .color(TEXT_MUTED),
                         );
                     });
                 }
@@ -2724,8 +3020,11 @@ impl SampCacheApp {
 
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
 
-        // Camera controls
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        // Camera controls, unless the button is used for editing
+        let edited = self.edit_pointer(ctx, &resp, rect);
+        let region = self.edit_tools_active();
+        let turns = resp.dragged_by(egui::PointerButton::Primary) && !edited;
+        if turns || (region && resp.dragged_by(egui::PointerButton::Secondary)) {
             let delta = resp.drag_delta();
             if ctx.input(|i| i.modifiers.shift) {
                 self.camera.pan(delta.x, delta.y);
@@ -2733,7 +3032,7 @@ impl SampCacheApp {
                 self.camera.orbit(-delta.x, delta.y);
             }
         }
-        if resp.dragged_by(egui::PointerButton::Secondary)
+        if (resp.dragged_by(egui::PointerButton::Secondary) && !region)
             || resp.dragged_by(egui::PointerButton::Middle)
         {
             let delta = resp.drag_delta();
@@ -2747,6 +3046,19 @@ impl SampCacheApp {
             }
         }
 
+        let aspect = rect.width().max(1.0) / rect.height().max(1.0);
+        if resp.clicked() && self.editing_model() && !edited && !region {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let ndc = [
+                    (p.x - rect.center().x) / (rect.width() * 0.5),
+                    (rect.center().y - p.y) / (rect.height() * 0.5),
+                ];
+                self.pick_part(ndc, aspect);
+            }
+        }
+        let (highlight, needs_damaged) = self.edit_highlight();
+        let (overlay, highlight_strength) = self.edit_overlay();
+
         let scene_arc = Arc::clone(&self.gl_scene);
         let camera_clone = self.camera.clone();
         let settings = RenderSettings {
@@ -2758,6 +3070,11 @@ impl SampCacheApp {
             backface_culling: self.config.backface_culling,
             bg_preset: self.config.bg_preset,
             model_rot_deg: self.model_rot_deg,
+            paint: self.config.paint,
+            show_damaged: self.config.show_damaged || needs_damaged,
+            highlight,
+            highlight_strength,
+            overlay,
             pending_screenshot: self.pending_screenshot.take(),
         };
 
@@ -2779,6 +3096,14 @@ impl SampCacheApp {
             })),
         };
         ui.painter().add(callback);
+        if let Some([x, y]) = self.dummy_marker(aspect) {
+            let at = rect.center() + Vec2::new(x * rect.width() * 0.5, -y * rect.height() * 0.5);
+            let painter = ui.painter_at(rect);
+            painter.circle_stroke(at, 8.0, Stroke::new(2.0_f32, ACCENT));
+            painter.circle_filled(at, 2.5, Color32::WHITE);
+        }
+
+        self.draw_edit_tools(ui, rect, resp.hovered());
 
         // Floating top-left subtle stats pill
         if let Some(ref dff) = self.loaded_dff {
@@ -2917,6 +3242,30 @@ impl SampCacheApp {
                         }
 
                         ui.separator();
+
+                        if self.loaded_dff.as_ref().is_some_and(|d| vehicle::is_vehicle(&d.model)) {
+                            let mut changed = false;
+                            for (color, tip) in self
+                                .config
+                                .paint
+                                .iter_mut()
+                                .zip(["Aracın 1. rengi", "Aracın 2. rengi"])
+                            {
+                                changed |= ui
+                                    .color_edit_button_srgb(color)
+                                    .on_hover_text(tip)
+                                    .changed();
+                            }
+                            let damaged = self.config.show_damaged;
+                            if icon_button(ui, ic::WRENCH, "Hasarlı parçaları göster", damaged) {
+                                self.config.show_damaged = !damaged;
+                                changed = true;
+                            }
+                            if changed {
+                                self.config.save();
+                            }
+                            ui.separator();
+                        }
 
                         if icon_button(ui, ic::MAGNIFYING_GLASS_MINUS, "Uzaklaştır", false) {
                             self.camera.zoom(1.22);
@@ -3170,12 +3519,19 @@ impl SampCacheApp {
                         TEXT_MUTED
                     };
                     ui.label(RichText::new(&self.status_message).size(11.0).color(color));
+                    let hint = if self.collision_active() {
+                        "Sol: Seç / Döndür  ·  Ctrl+Sol: Ekle  ·  Sağ: Döndür  ·  Orta: Kaydır  ·  Tekerlek: Zoom"
+                    } else if self.region_active() {
+                        "Sol: Seç  ·  Ctrl+Sol: Çıkar  ·  Sağ: Döndür  ·  Orta: Kaydır  ·  Tekerlek: Zoom"
+                    } else if self.loaded_dff.is_some() {
+                        "Sol: Döndür  ·  Sağ/Shift+Sol: Kaydır  ·  Tekerlek: Zoom  ·  F: Sığdır"
+                    } else if self.loaded_txd.is_some() {
+                        "Sürükle: Kaydır  ·  Tekerlek: Zoom"
+                    } else {
+                        ""
+                    };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Sol: Döndür  ·  Sağ/Shift+Sol: Kaydır  ·  Tekerlek: Zoom  ·  F: Sığdır")
-                                .size(10.5)
-                                .color(TEXT_DIM),
-                        );
+                        ui.label(RichText::new(hint).size(10.5).color(TEXT_DIM));
                     });
                 });
             });
@@ -3311,7 +3667,7 @@ impl SampCacheApp {
                             .store(true, std::sync::atomic::Ordering::Relaxed);
                         self.ai_running = false;
                         self.ai_rx = None;
-                        if let Some(ref folder) = self.current_folder {
+                        if let Some(ref folder) = self.location {
                             self.ai_store.save(folder);
                         }
                     }
@@ -3352,11 +3708,17 @@ impl SampCacheApp {
                     .spacing([20.0, 7.0])
                     .striped(true)
                     .show(ui, |ui| {
-                        kv_row(ui, "Ctrl + O", "Klasör seç");
+                        kv_row(ui, "Ctrl + O", "Klasör aç");
+                        kv_row(ui, "Ctrl + Shift + O", "IMG arşivi aç");
+                        kv_row(ui, "Ctrl + S / Ctrl + Shift + S", "Arşivi kaydet / farklı kaydet");
+                        kv_row(ui, "Ctrl + A", "Arşivde listelenenlerin hepsini seç");
+                        kv_row(ui, "Ctrl / Shift + Tık", "Arşivde birden çok kayıt seç");
+                        kv_row(ui, "F2 / Delete", "Kaydı yeniden adlandır / sil");
                         kv_row(ui, "Ctrl + F", "Arama kutusuna odaklan");
                         kv_row(ui, "↑ / ↓ (J / K)", "Listede önceki / sonraki dosya");
                         kv_row(ui, "Sol Tık Sürükle", "Kamerayı döndür (Orbit)");
                         kv_row(ui, "Sağ / Orta / Shift+Sol", "Kamerayı kaydır (Pan)");
+                        kv_row(ui, "Sağ Tık Sürükle (Bölge)", "Bölge düzenlerken kamerayı döndür");
                         kv_row(ui, "Fare Tekerleği", "Yakınlaştır / Uzaklaştır");
                         kv_row(ui, "F / Home", "Kamerayı modele sığdır");
                         kv_row(ui, "W", "Tel kafes modunu değiştir");
@@ -3371,20 +3733,45 @@ impl SampCacheApp {
             });
         self.show_help_modal = open;
     }
-}
 
-impl eframe::App for SampCacheApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn frame(&mut self, ctx: &egui::Context) {
         self.poll_background_tasks(ctx);
+        self.guard_close(ctx);
+        self.handle_dropped_files(ctx);
         self.handle_shortcuts(ctx);
         self.draw_top_bar(ctx);
+        self.draw_archive_bar(ctx);
         self.draw_status_bar(ctx);
         self.draw_sidebar(ctx);
         self.draw_inspector(ctx);
         self.draw_center_viewport(ctx);
+        self.finish_edit(ctx);
         self.draw_ai_modal(ctx);
         self.draw_help_modal(ctx);
+        self.draw_dialog(ctx);
     }
+}
+
+impl eframe::App for SampCacheApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame(ctx);
+    }
+}
+
+/// The standard bordered button of the top bars and dialogs.
+fn bar_button(ui: &mut egui::Ui, text: &str, primary: bool) -> egui::Response {
+    let (fill, border) = if primary {
+        (ACCENT_SOFT, ACCENT)
+    } else {
+        (BG_ELEVATED, BORDER)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.5))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(CornerRadius::same(6))
+            .min_size(Vec2::new(30.0, 30.0)),
+    )
 }
 
 fn section_header(ui: &mut egui::Ui, title: &str) {

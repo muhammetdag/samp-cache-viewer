@@ -1,8 +1,11 @@
 pub mod ai;
 pub mod app;
+pub mod archive;
 pub mod cache;
 pub mod config;
 pub mod export;
+pub mod game;
 pub mod raster;
 pub mod renderer;
 pub mod rw;
+pub mod vehicle;

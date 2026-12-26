@@ -1,3 +1,4 @@
+use crate::archive::{safe_file_name, Archive, Source};
 use crate::rw::{dff, txd};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,8 @@ use std::path::{Path, PathBuf};
 pub enum FileKind {
     Dff,
     Txd,
+    /// Anything else an IMG archive can hold (.col, .ifp, .ipl, ...). Never listed for folders.
+    Other,
 }
 
 impl FileKind {
@@ -13,6 +16,15 @@ impl FileKind {
         match self {
             FileKind::Dff => "DFF",
             FileKind::Txd => "TXD",
+            FileKind::Other => "Diğer",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.rsplit_once('.') {
+            Some((_, ext)) if ext.eq_ignore_ascii_case("dff") => FileKind::Dff,
+            Some((_, ext)) if ext.eq_ignore_ascii_case("txd") => FileKind::Txd,
+            _ => FileKind::Other,
         }
     }
 }
@@ -39,7 +51,7 @@ impl ModelCategory {
 }
 
 pub fn classify_model(kind: FileKind, frame_names: &[String], tex_names: &[String]) -> ModelCategory {
-    if kind == FileKind::Txd {
+    if kind != FileKind::Dff {
         return ModelCategory::Unknown;
     }
 
@@ -189,7 +201,12 @@ pub struct CacheEntry {
     pub name: String,
     pub name_lower: String,
     pub stem: String,
+    /// Location shown to the user. For archive entries this is `<archive>\<name>`, not a real file.
     pub path: PathBuf,
+    /// Where the bytes are read from.
+    pub source: Source,
+    /// Id of the matching `archive::Entry` when an IMG archive is open.
+    pub archive_id: Option<u64>,
     pub kind: FileKind,
     pub category: ModelCategory,
     pub size_bytes: u64,
@@ -209,6 +226,62 @@ pub struct CacheEntry {
     pub matched_tex_count: usize,
     /// Cached best TXD candidate index (for DFF entries)
     pub best_txd_id: Option<usize>,
+}
+
+impl CacheEntry {
+    fn new(name: String, stem: String, path: PathBuf, source: Source, size_bytes: u64) -> Self {
+        let kind = FileKind::from_name(&name);
+        CacheEntry {
+            id: 0,
+            name_lower: name.to_ascii_lowercase(),
+            name,
+            stem,
+            path,
+            source,
+            archive_id: None,
+            kind,
+            category: ModelCategory::Unknown,
+            size_bytes,
+            // There is nothing to index in other file types.
+            indexed: kind == FileKind::Other,
+            parse_error: None,
+            rw_version: 0,
+            texture_names: Vec::new(),
+            textures_lower: Vec::new(),
+            frame_names: Vec::new(),
+            frames_lower: Vec::new(),
+            vertex_count: 0,
+            triangle_count: 0,
+            geometry_count: 0,
+            texture_count: 0,
+            matched_tex_count: 0,
+            best_txd_id: None,
+        }
+    }
+
+    /// Extension in upper case, for file types without their own label.
+    /// Takes over the result of indexing this entry.
+    pub fn set_index(&mut self, res: IndexResult) {
+        self.indexed = true;
+        self.parse_error = res.parse_error;
+        self.rw_version = res.rw_version;
+        self.textures_lower = res.texture_names.iter().map(|s| s.to_lowercase()).collect();
+        self.texture_names = res.texture_names;
+        self.frames_lower = res.frame_names.iter().map(|s| s.to_lowercase()).collect();
+        self.frame_names = res.frame_names;
+        self.category = res.category;
+        self.vertex_count = res.vertex_count;
+        self.triangle_count = res.triangle_count;
+        self.geometry_count = res.geometry_count;
+        self.texture_count = res.texture_count;
+    }
+
+    pub fn type_label(&self) -> String {
+        match (self.kind, self.name.rsplit_once('.')) {
+            (FileKind::Other, Some((_, ext))) if !ext.is_empty() => ext.to_uppercase(),
+            _ => self.kind.label().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +341,7 @@ impl CacheIndex {
             match entry.kind {
                 FileKind::Txd => self.tex_to_txds.entry(key).or_default().push(entry.id),
                 FileKind::Dff => self.tex_to_dffs.entry(key).or_default().push(entry.id),
+                FileKind::Other => {}
             }
         }
     }
@@ -386,48 +460,20 @@ pub fn scan_cache_folder(dir: &Path, recursive: bool) -> Vec<CacheEntry> {
                 }
                 continue;
             }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            let kind = if ext.eq_ignore_ascii_case("dff") {
-                FileKind::Dff
-            } else if ext.eq_ignore_ascii_case("txd") {
-                FileKind::Txd
-            } else {
-                continue;
-            };
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
+            if FileKind::from_name(&name) == FileKind::Other {
+                continue;
+            }
             let stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             let size_bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
-            entries.push(CacheEntry {
-                id: 0,
-                name_lower: name.to_ascii_lowercase(),
-                name,
-                stem,
-                path,
-                kind,
-                category: ModelCategory::Unknown,
-                size_bytes,
-                indexed: false,
-                parse_error: None,
-                rw_version: 0,
-                texture_names: Vec::new(),
-                textures_lower: Vec::new(),
-                frame_names: Vec::new(),
-                frames_lower: Vec::new(),
-                vertex_count: 0,
-                triangle_count: 0,
-                geometry_count: 0,
-                texture_count: 0,
-                matched_tex_count: 0,
-                best_txd_id: None,
-            });
+            let source = Source::Disk(path.clone());
+            entries.push(CacheEntry::new(name, stem, path, source, size_bytes));
         }
     }
 
@@ -438,8 +484,33 @@ pub fn scan_cache_folder(dir: &Path, recursive: bool) -> Vec<CacheEntry> {
     entries
 }
 
-pub fn index_single_file(id: usize, path: &Path, kind: FileKind) -> IndexResult {
-    let bytes = match std::fs::read(path) {
+/// Lists an IMG archive in archive order, so an entry's id is its position there.
+pub fn archive_entries(archive: &Archive) -> Vec<CacheEntry> {
+    let base = archive.path.clone().unwrap_or_default();
+    archive
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(id, a)| {
+            // The name is untrusted and ends up in export file names.
+            let safe = safe_file_name(&a.name);
+            let stem = safe.rsplit_once('.').map_or(safe.as_str(), |(s, _)| s);
+            let mut entry = CacheEntry::new(
+                a.name.clone(),
+                stem.to_string(),
+                base.join(&safe),
+                a.source.clone(),
+                a.size(),
+            );
+            entry.id = id;
+            entry.archive_id = Some(a.id);
+            entry
+        })
+        .collect()
+}
+
+pub fn index_entry(id: usize, source: &Source, kind: FileKind) -> IndexResult {
+    let bytes = match source.read() {
         Ok(b) => b,
         Err(e) => {
             return IndexResult {
@@ -512,6 +583,18 @@ pub fn index_single_file(id: usize, path: &Path, kind: FileKind) -> IndexResult 
                 geometry_count: 0,
                 texture_count: 0,
             },
+        },
+        FileKind::Other => IndexResult {
+            id,
+            parse_error: None,
+            rw_version: 0,
+            texture_names: Vec::new(),
+            frame_names: Vec::new(),
+            category: ModelCategory::Unknown,
+            vertex_count: 0,
+            triangle_count: 0,
+            geometry_count: 0,
+            texture_count: 0,
         },
     }
 }

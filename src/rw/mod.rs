@@ -1,5 +1,6 @@
 pub mod dff;
 pub mod dxt;
+pub mod edit;
 pub mod txd;
 
 use std::fmt;
@@ -44,6 +45,7 @@ pub const CHUNK_PIPELINE_SET: u32 = 0x0253_F2F3;
 pub const CHUNK_BREAKABLE_MODEL: u32 = 0x0253_F2FD;
 pub const CHUNK_EXTRA_VERT_COLOR: u32 = 0x0253_F2F9;
 pub const CHUNK_2DFX: u32 = 0x0253_F2F8;
+pub const CHUNK_COLLISION: u32 = 0x0253_F2FA;
 
 #[derive(Debug, Clone)]
 pub struct RwError {
@@ -150,7 +152,7 @@ pub fn chunk_type_name(chunk_type: u32) -> &'static str {
         CHUNK_2DFX => "2DFX",
         0x0253_F2F3 => "PipelineSet",
         0x0253_F2F4 => "UvAnimPLG",
-        0x0253_F2FA => "Col",
+        CHUNK_COLLISION => "Col",
         0x0253_F2FB => "Envmapping",
         _ => "Unknown",
     }
@@ -312,6 +314,10 @@ fn parse_chunk_tree_range(
         let Ok(hdr) = r.read_chunk_header() else {
             break;
         };
+        // Zero padding up to the next IMG sector, not a chunk.
+        if hdr.chunk_type == 0 && hdr.size == 0 && hdr.lib_id == 0 {
+            break;
+        }
         let chunk_end = hdr.end_offset();
         if chunk_end > safe_end || chunk_end < hdr.data_offset {
             break;

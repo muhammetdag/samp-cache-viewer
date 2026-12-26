@@ -1,5 +1,4 @@
 /target
-Cargo.lock
 *.pdb
 *.tmp
 *.log
@@ -7,3 +6,8 @@ Cargo.lock
 Thumbs.db
 .vscode/
 .idea/
+# Game files and the backups the app makes
+*.img
+*.img.bak
+*.dff
+*.txd

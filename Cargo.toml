@@ -2,7 +2,11 @@
 name = "samp-cache-viewer"
 version = "0.1.0"
 edition = "2021"
-description = "Professional pure-Rust SA-MP cache (.dff / .txd) viewer with 3D preview and automatic texture matching"
+description = "Pure-Rust SA-MP cache (.dff / .txd) viewer, IMG archive editor and model editor with 3D preview and automatic texture matching"
+license = "MIT"
+repository = "https://github.com/muhammetdag/samp-cache-viewer"
+readme = "README.md"
+keywords = ["gta", "samp", "renderware", "dff", "txd"]
 
 [dependencies]
 eframe = "0.31"
