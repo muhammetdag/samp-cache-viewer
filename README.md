@@ -20,7 +20,15 @@
 
 The interface is in Turkish; button names are given in *italics* below.
 
-**Contents:** [Features](#features) · [Build & Run](#build--run) · [Editing a model](#editing-a-model) · [Türkçe kullanım](#türkçe-kullanım) · [Shortcuts](#keyboard-shortcuts--kısayollar) · [Limits](#limits) · [Project layout](#project-layout) · [Tests](#tests) · [Contributing](#contributing) · [License](#license)
+**Contents:** [Download](#download) · [Features](#features) · [Build & Run](#build--run) · [Editing a model](#editing-a-model) · [Türkçe kullanım](#türkçe-kullanım) · [Shortcuts](#keyboard-shortcuts--kısayollar) · [Limits](#limits) · [Project layout](#project-layout) · [Tests](#tests) · [Contributing](#contributing) · [License](#license)
+
+---
+
+## Download
+
+Get `samp-cache-viewer.exe` from the [latest release](https://github.com/muhammetdag/samp-cache-viewer/releases/latest) and run it; there is nothing to install (64-bit Windows).
+
+**TR:** [Son sürümden](https://github.com/muhammetdag/samp-cache-viewer/releases/latest) `samp-cache-viewer.exe` dosyasını indirip çalıştırman yeterli, kurulum gerekmez (64 bit Windows).
 
 ---
 

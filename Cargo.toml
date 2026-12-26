@@ -1,6 +1,6 @@
 [package]
 name = "samp-cache-viewer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Pure-Rust SA-MP cache (.dff / .txd) viewer, IMG archive editor and model editor with 3D preview and automatic texture matching"
 license = "MIT"
